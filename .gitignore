@@ -14,5 +14,6 @@ TestResults/
 coverage*.xml
 *.received.*
 
-# Internal design notes, not published
+# Internal notes, not published
 DESIGN.md
+HANDBOOK.md
