@@ -12,7 +12,7 @@
     <Description>A provider-agnostic API key pool for .NET: rotation, quota-aware cooldown, per-key concurrency limits, health tracking and durable state. Keeps requests flowing across many LLM API keys when one is rate limited. Composes with Polly rather than replacing it.</Description>
     <PackageTags>llm;ai;openai;gemini;anthropic;api-key;key-rotation;rate-limit;quota;resilience;failover;load-balancing</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
@@ -25,12 +25,14 @@
   </PropertyGroup>
 
   <!--
-    Abstractions only, pinned to 8.0.x so a net8.0 consumer is not dragged onto a newer
-    runtime just by installing this package.
+    Pinned to 8.0.x so a net8.0 consumer is not dragged onto a newer runtime just by
+    installing this package. Everything here except Microsoft.Extensions.Http is an
+    abstractions package; Http is needed for the IHttpClientBuilder integration.
   -->
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.2" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="8.0.1" />
     <PackageReference Include="Microsoft.Extensions.Options" Version="8.0.2" />
   </ItemGroup>
 

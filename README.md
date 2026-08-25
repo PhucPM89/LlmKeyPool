@@ -44,8 +44,32 @@ builder.Services.AddLlmKeyPool("gemini", pool =>
 });
 ```
 
-Run your call through it. The pool hands you a key, you make the request, you tell it what
-happened:
+Then hook it to an `HttpClient` and you are done. Every request gets a key, and a rate
+limited response is retried on a different one:
+
+```csharp
+builder.Services.AddHttpClient("gemini", c => c.BaseAddress = new Uri("https://generativelanguage.googleapis.com/v1beta/"))
+    .AddLlmKeyPool("gemini", o =>
+    {
+        o.Placement = KeyPlacement.Header("x-goog-api-key");   // or BearerToken(), QueryString("key")
+        o.MaxKeyAttempts = 3;
+    })
+    .AddStandardResilienceHandler();   // optional: Polly, inside each key attempt
+```
+
+Calling code does not change and does not know the pool exists:
+
+```csharp
+var response = await http.PostAsJsonAsync("models/gemini-2.5-flash:generateContent", body, ct);
+```
+
+The handler returns the last failed response instead of throwing, which is what you expect
+from `HttpClient`. Note that with `MaxKeyAttempts > 1` the request body is buffered so it
+can be replayed on the next key.
+
+### Driving the pool yourself
+
+If you are not on `HttpClient`, or you want control over what counts as a failure:
 
 ```csharp
 var text = await pool.ExecuteAsync(async (lease, ct) =>
@@ -137,11 +161,29 @@ A cooldown that lasts until tomorrow is useless if a redeploy wipes it, since th
 request walks straight back into an empty budget.
 
 ```csharp
-pool.PersistTo(new InMemoryKeyStateStore());   // file and Redis stores are on the way
+pool.PersistTo(new FileKeyStateStore("state/gemini-keys.json"));
 ```
 
-Snapshots are keyed by fingerprint and carry no key material, so they are safe on a mounted
-volume or in a shared cache. Restoring can extend a cooldown but never shorten one.
+Snapshots are keyed by fingerprint and carry no key material, so the file is safe on a
+mounted volume. Writes land on a temp file and are moved into place, so a crash mid-write
+leaves the previous snapshot intact. Restoring can extend a cooldown but never shorten one.
+
+A Redis store for sharing health across processes is next.
+
+## Metrics and traces
+
+The pool emits under the meter and activity source `LlmKeyPool`:
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .WithMetrics(m => m.AddMeter(KeyPoolTelemetry.Name))
+    .WithTracing(t => t.AddSource(KeyPoolTelemetry.Name));
+```
+
+Counters for rents, cooldowns (tagged by quota class) and disables, a histogram of how long
+a rent waited, and gauges for available keys and in-flight requests. Key ids stay out of
+metric tags, since 50 keys would mean 50 time series per instrument. The id goes on the
+trace span instead.
 
 ## Testing
 
@@ -155,7 +197,7 @@ time.Advance(TimeSpan.FromHours(8));
 Assert.Equal(KeyStatus.Available, pool.Inspect()[0].Status);
 ```
 
-97 tests covering day-long windows and DST transitions run in about 100 ms.
+123 tests covering day-long windows and DST transitions run in about 250 ms.
 
 ## What this is not
 

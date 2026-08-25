@@ -12,7 +12,8 @@ internal static class TestPool
 
     internal static (KeyPool Pool, FakeTimeProvider Time) Create(
         int keyCount = 3,
-        Action<KeyPoolOptions>? configure = null)
+        Action<KeyPoolOptions>? configure = null,
+        string name = "test")
     {
         var time = new FakeTimeProvider(Start);
         var options = new KeyPoolOptions
@@ -28,7 +29,7 @@ internal static class TestPool
 
         configure?.Invoke(options);
 
-        return (new KeyPool("test", options), time);
+        return (new KeyPool(name, options), time);
     }
 
     internal static string IdOf(this KeyPool pool, int index) => pool.Inspect()[index].KeyId;

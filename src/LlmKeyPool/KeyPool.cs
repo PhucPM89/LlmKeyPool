@@ -1,3 +1,4 @@
+using LlmKeyPool.Diagnostics;
 using LlmKeyPool.Selection;
 using LlmKeyPool.Storage;
 using Microsoft.Extensions.Logging;
@@ -8,7 +9,7 @@ namespace LlmKeyPool;
 /// <summary>
 /// The default <see cref="IKeyPool"/> implementation.
 /// </summary>
-public sealed class KeyPool : IKeyPool
+public sealed class KeyPool : IKeyPool, IDisposable
 {
     // Landing a hair past the reset avoids retrying on the boundary and being told to wait again.
     private static readonly TimeSpan CooldownOvershoot = TimeSpan.FromMilliseconds(250);
@@ -17,6 +18,7 @@ public sealed class KeyPool : IKeyPool
     private readonly KeyEntry[] _entries;
     private readonly Dictionary<string, KeyEntry> _byId;
     private readonly ILogger _logger;
+    private readonly KeyPoolDiagnostics _diagnostics;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
 
     private long _cursor;
@@ -45,6 +47,7 @@ public sealed class KeyPool : IKeyPool
             .ToArray();
 
         _byId = _entries.ToDictionary(entry => entry.Key.Id, StringComparer.Ordinal);
+        _diagnostics = new KeyPoolDiagnostics(name, this, Inspect);
     }
 
     /// <inheritdoc />
@@ -231,6 +234,7 @@ public sealed class KeyPool : IKeyPool
     {
         var now = _options.TimeProvider.GetUtcNow();
         entry.RecordFailure(verdict, now);
+        _diagnostics.RecordVerdict(verdict);
 
         if (verdict.Outcome == KeyOutcome.Unauthorized)
         {
@@ -263,6 +267,8 @@ public sealed class KeyPool : IKeyPool
 
         var maxWait = options?.MaxWait ?? _options.DefaultMaxWait;
         var deadline = _options.TimeProvider.GetUtcNow() + maxWait;
+        var startedAt = _options.TimeProvider.GetTimestamp();
+        using var activity = _diagnostics.StartRent(attempt);
 
         while (true)
         {
@@ -280,8 +286,10 @@ public sealed class KeyPool : IKeyPool
 
             if (available.Length > 0)
             {
+                // Increment returns the post-increment value, so the first rent of a fresh pool
+                // would otherwise start at the second key rather than the first.
                 var context = new RentContext(
-                    Interlocked.Increment(ref _cursor),
+                    Interlocked.Increment(ref _cursor) - 1,
                     now,
                     options?.AffinityKey);
 
@@ -291,7 +299,7 @@ public sealed class KeyPool : IKeyPool
                 {
                     if (entry.Gate.Wait(0, CancellationToken.None))
                     {
-                        return Lease(entry, attempt, now);
+                        return Lease(entry, attempt, now, startedAt);
                     }
                 }
 
@@ -303,7 +311,7 @@ public sealed class KeyPool : IKeyPool
                 var afterWait = _options.TimeProvider.GetUtcNow();
                 if (preferred.IsAvailable(afterWait))
                 {
-                    return Lease(preferred, attempt, afterWait);
+                    return Lease(preferred, attempt, afterWait, startedAt);
                 }
 
                 // It went into cooldown while we queued; hand the slot back and re-select.
@@ -329,9 +337,10 @@ public sealed class KeyPool : IKeyPool
         }
     }
 
-    private KeyLease Lease(KeyEntry entry, int attempt, DateTimeOffset now)
+    private KeyLease Lease(KeyEntry entry, int attempt, DateTimeOffset now, long startedAt)
     {
         entry.OnRented(now);
+        _diagnostics.RecordRent(entry.Key.Id, _options.TimeProvider.GetElapsedTime(startedAt).TotalMilliseconds);
         return new KeyLease(this, entry, attempt);
     }
 
@@ -419,6 +428,7 @@ public sealed class KeyPool : IKeyPool
     {
         var states = Inspect();
         var earliest = EarliestCooldown(_entries);
+        _diagnostics.RecordRentFailure(detail);
 
         return new NoKeyAvailableException(
             Name,
@@ -477,6 +487,13 @@ public sealed class KeyPool : IKeyPool
         }
 
         _ = SaveQuietlyAsync();
+    }
+
+    /// <summary>Releases the pool's metric instruments.</summary>
+    public void Dispose()
+    {
+        _diagnostics.Dispose();
+        _loadGate.Dispose();
     }
 
     private async Task SaveQuietlyAsync()
