@@ -13,3 +13,6 @@ artifacts/
 TestResults/
 coverage*.xml
 *.received.*
+
+# Internal design notes, not published
+DESIGN.md

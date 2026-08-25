@@ -4,52 +4,34 @@
 [![NuGet](https://img.shields.io/nuget/v/LlmKeyPool.svg)](https://www.nuget.org/packages/LlmKeyPool)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A provider-agnostic **API key pool** for .NET. Rotation, quota-aware cooldown, per-key
-concurrency limits, health tracking, and state that survives a restart — for applications
-holding several LLM API keys that need requests to keep flowing when one key is rate limited.
-
-```
-                       ┌──────────────────────────────┐
-   request ───────────▶│          IKeyPool            │
-                       │                              │
-                       │  select ──▶ lease ──▶ report │
-                       └───────┬──────────────────────┘
-                               │
-        ┌──────────┬───────────┼───────────┬──────────┐
-        ▼          ▼           ▼           ▼          ▼
-     key #1     key #2      key #3      key #4     key #5
-    cooling     cooling    available    disabled   available
-   RPD · 6h12m  TPM · 18s  in-flight:2    401      in-flight:0
-```
-
-## Why not just Polly?
-
-Polly answers *"this request failed — how should I retry it?"*. LlmKeyPool answers
-*"which credential should this request use, and which ones are burnt right now?"*
-They compose; this is not a replacement.
-
-A `429` from an LLM provider is not a generic transient fault. It names a **dimension** —
-requests or tokens, per minute or per day — and implies a recovery window that ranges from
-20 seconds to the provider's next daily reset. Backing off on the same key is the wrong
-move: the key is out of budget, not momentarily unlucky.
-
-```csharp
-// What retry-only resilience does with a spent daily quota:
-key A → 429 → wait 1s → 429 → wait 2s → 429 → wait 4s → 429 → give up
-
-// What a key pool does:
-key A → 429 "requests per day" → cool A until 00:00 Pacific → key B → 200
-```
-
-## Install
+If your app holds more than one LLM API key, something has to decide which key each
+request uses and which keys are currently rate limited. This is that piece.
 
 ```bash
 dotnet add package LlmKeyPool
 ```
 
-Targets `net8.0` and `net9.0`. Depends only on `Microsoft.Extensions.*` abstractions.
+## The problem
 
-## Quick start
+I hit this building a batch translation pipeline. Ten Gemini keys, a hundred thousand
+chapters to push through them. The first version retried on 429 with exponential backoff
+and got nowhere, because a key that returned "quota exceeded: requests per day" is not
+going to succeed 8 seconds later. It needs to sit out until Google's daily reset, and the
+request needs a different key right now.
+
+That turns out to be a different job from retrying:
+
+```
+retry-only:   key A → 429 → 1s → 429 → 2s → 429 → 4s → 429 → give up
+key pool:     key A → 429 "RPD" → cool A until 00:00 PT → key B → 200
+```
+
+Polly does the first job well. It has no opinion about credentials, which is correct for
+Polly and leaves this gap. The two compose: the pool picks the key, Polly wraps the call.
+
+## Usage
+
+Register a pool:
 
 ```csharp
 builder.Services.AddLlmKeyPool("gemini", pool =>
@@ -62,76 +44,76 @@ builder.Services.AddLlmKeyPool("gemini", pool =>
 });
 ```
 
-Then run work through the pool. It picks the key, you make the call, you report what happened:
+Run your call through it. The pool hands you a key, you make the request, you tell it what
+happened:
 
 ```csharp
-public sealed class Translator(IKeyPoolProvider pools, HttpClient http)
+var text = await pool.ExecuteAsync(async (lease, ct) =>
 {
-    private readonly IKeyPool _pool = pools.Get("gemini");
+    using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+    {
+        Content = JsonContent.Create(payload),
+    };
+    request.Headers.Add("x-goog-api-key", lease.Key.Value);
 
-    public Task<string> TranslateAsync(string text, CancellationToken ct) =>
-        _pool.ExecuteAsync(async (lease, token) =>
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint)
-            {
-                Content = JsonContent.Create(new { text }),
-            };
-            request.Headers.Add("x-goog-api-key", lease.Key.Value);
+    using var response = await http.SendAsync(request, ct);
 
-            using var response = await http.SendAsync(request, token);
+    if (!response.IsSuccessStatusCode)
+    {
+        var body = await response.Content.ReadAsStringAsync(ct);
+        lease.ReportFailure(response, body);
+        response.EnsureSuccessStatusCode();   // throwing is what triggers the rotation
+    }
 
-            if (!response.IsSuccessStatusCode)
-            {
-                var body = await response.Content.ReadAsStringAsync(token);
-                lease.ReportFailure((int)response.StatusCode, response.ToHeaderDictionary(), body);
-                response.EnsureSuccessStatusCode();   // throw to rotate onto the next key
-            }
-
-            var result = await response.Content.ReadFromJsonAsync<Result>(token);
-            lease.ReportSuccess(result!.Usage.TotalTokens);
-            return result.Text;
-        }, cancellationToken: ct);
-}
+    var result = await response.Content.ReadFromJsonAsync<Result>(ct);
+    lease.ReportSuccess(result!.Usage.TotalTokens);
+    return result.Text;
+}, cancellationToken: ct);
 ```
 
-`ExecuteAsync` rents a key, runs your delegate, classifies any throw through the pool's
-failure policy, cools the key for the right window, and retries on the **next** key —
-up to `MaxKeyAttempts`.
+If the delegate throws, the pool classifies the error, cools the key for however long that
+particular failure warrants, and runs the delegate again on the next key. Returning a value
+ends the call, so throw when you want to rotate.
 
-## What the failure policy knows
+Pass the response body if you have it. For several providers the quota dimension only
+appears in the error text, and without it every 429 looks the same.
 
-This is the part a generic resilience library deliberately leaves open.
+## What it does with a 429
 
-| Signal | Handling |
-|---|---|
-| `Retry-After` | Honoured first, as seconds or as an HTTP-date |
-| `x-ratelimit-reset-tokens` / `-requests` | Read as Go-style durations (`6m0s`, `88ms`) |
-| `anthropic-ratelimit-*-reset` | Read as RFC 3339 timestamps |
-| `"Please retry in 58.09s"` | Parsed — but only when it reads as a wait hint, not from any digits in the message |
-| `TPD` / `RPD` / `"tokens per day"` | Cooled until the provider's **own** daily reset — midnight Pacific for Gemini, not UTC |
-| `TPM` / `RPM` | The provider's own number wins; a one-minute floor otherwise |
-| `insufficient_quota` | Key **disabled**, not cooled — waiting does not refill a prepaid balance |
-| `401` / `403` | Disabled. A quota-shaped `403` is cooled instead, since some providers report a spent budget that way |
-| `5xx`, transport faults | Rotated without penalising the credential |
-| `400` / `404` | **Fatal** — a malformed request fails identically on every key, so the pool is not burnt rediscovering your bug |
-| Rate limited, dimension unstated | Conservative window that doubles with the failure streak. Guessing short recreates a refill-drain loop that hammers a spent key forever |
+Most of the value is here, in `IKeyFailurePolicy`. The order is: `Retry-After` if present,
+then provider reset headers, then a wait hint in the error text, then a default for whichever
+dimension the message named.
 
-Built-in profiles: `Generic`, `Gemini`, `OpenAI`. Add your own with `QuotaPolicyProfile`,
+The dimensions are treated differently on purpose:
+
+* **Per minute.** Trust the provider's number. When Gemini says "Please retry in 12.5s" that
+  is accurate and rounding it up to a minute wastes the key.
+* **Per day.** Ignore a short hint and wait for the actual reset. `Retry-After: 30` on a
+  spent daily budget is wrong, and Gemini's daily quota resets at midnight *Pacific*, not
+  UTC and not your local time.
+* **Not stated.** Start conservative and double on a streak. Guessing short here is how you
+  end up hammering a dead key every 60 seconds for an hour.
+
+Other cases: `insufficient_quota` disables the key instead of cooling it, because waiting
+does not refill a prepaid balance. `401` disables. A quota-shaped `403` cools, since some
+providers report a spent budget that way. `5xx` and transport faults rotate without blaming
+the key. `400` and `404` fail immediately, because a malformed request fails the same way on
+every key and there is no reason to burn the pool rediscovering your own bug.
+
+Profiles ship for `Generic`, `Gemini` and `OpenAI`. Write your own with `QuotaPolicyProfile`,
 or mix providers in one pool with `CompositeFailurePolicy`.
 
-## Selection strategies
+## Picking a key
 
-| Strategy | Use it when |
-|---|---|
-| `RoundRobin` *(default)* | Even rotation |
-| `LeastRecentlyUsed` | RPM-bound free tiers — maximises spacing between hits on one key |
-| `LeastLoaded` | Long, variable-latency calls |
+`KeySelectors.RoundRobin` is the default. `LeastRecentlyUsed` spaces out hits on any one key,
+which is what you want against RPM-limited free tiers. `LeastLoaded` goes by in-flight count.
 
-The round-robin cursor is reserved with `Interlocked.Increment` **when the order is built**,
-not when a response arrives. Advancing on completion lets every concurrent caller read the
-same cursor and stampede one key while the rest of the pool sits idle.
+One implementation note, because I got it wrong the first time: the round-robin cursor is
+reserved when the candidate order is built, not when a response comes back. If you advance
+it on completion, every concurrent caller reads the same value before any response lands and
+they all pile onto the same key while the rest of the pool sits idle.
 
-## Inspecting the pool
+## Looking at the pool
 
 ```csharp
 app.MapGet("/keypool", (IKeyPoolProvider pools) => pools.Get("gemini").Inspect());
@@ -139,59 +121,56 @@ app.MapGet("/keypool", (IKeyPoolProvider pools) => pools.Get("gemini").Inspect()
 
 ```
 key           status     quota   resumes in   ok/err   tokens
-────────────  ─────────  ──────  ───────────  ───────  ──────
 AIza~4f2c1d9a cooling    RPD     6h 12m       412/3    1.2M
 AIza~9a30bb17 cooling    TPM     18s          388/1    980K
-AIza~7c1e0d55 available  —       —            401/0    1.1M
-AQ.A~d1b93f60 disabled   Auth    —            0/1      0
+AIza~7c1e0d55 available  -       -            401/0    1.1M
+AQ.A~d1b93f60 disabled   Auth    -            0/1      0
 ```
 
-`KeyState` carries no secret material, so it is safe to serialise into a status endpoint.
-Keys are identified by a fingerprint — a four-character provider prefix plus a hash — and
-`ApiKey.ToString()` is masked, so a stray log line cannot leak a credential.
+Keys are identified by a fingerprint: four characters of prefix, enough to tell the provider
+apart, plus a hash. `KeyState` has no secret in it and `ApiKey.ToString()` is masked, so a
+status endpoint or a stray log line cannot leak a credential.
 
-## Persistence
+## Keeping state across restarts
 
-A day-class cooldown is worthless if it evaporates on redeploy: the next request goes
-straight back into an empty budget.
+A cooldown that lasts until tomorrow is useless if a redeploy wipes it, since the next
+request walks straight back into an empty budget.
 
 ```csharp
-pool.PersistTo(new InMemoryKeyStateStore());   // FileKeyStateStore and Redis land in v0.2/v0.3
+pool.PersistTo(new InMemoryKeyStateStore());   // file and Redis stores are on the way
 ```
 
-Snapshots are keyed by fingerprint and contain no key material, so they are safe to write
-to a mounted volume or a shared cache. On import, cooldowns merge **forward** — a restored
-snapshot can extend a lock but never shorten one.
+Snapshots are keyed by fingerprint and carry no key material, so they are safe on a mounted
+volume or in a shared cache. Restoring can extend a cooldown but never shorten one.
 
 ## Testing
 
-Every cooldown computation goes through `TimeProvider`, so the suite drives the clock:
+Every time calculation goes through `TimeProvider`, so tests drive the clock instead of
+sleeping:
 
 ```csharp
 var time = new FakeTimeProvider(start);
-// ... cool a key for 8 hours ...
+// cool a key for 8 hours
 time.Advance(TimeSpan.FromHours(8));
 Assert.Equal(KeyStatus.Available, pool.Inspect()[0].Status);
 ```
 
-93 tests covering day-long quota windows and DST transitions run in about 100 ms.
+97 tests covering day-long windows and DST transitions run in about 100 ms.
 
-## Scope
+## What this is not
 
-Out of scope on purpose:
+It does not send requests or parse responses. Your provider SDK does that. It does not retry
+inside a single key, since Polly already does. It does not track cost or route between
+models. It is a library, not a gateway process.
 
-- Sending LLM requests or parsing responses — that belongs to your provider SDK.
-- Retry and backoff *within* one key — Polly owns that and composes cleanly.
-- Cost accounting and model routing — the pool reports token counts and stops there.
-- Running as a gateway process — this is an in-process library.
+Requires .NET 8 or 9. Only depends on `Microsoft.Extensions.*` abstractions.
 
-## A note on quotas
+## On quotas
 
-This library is for applications that legitimately hold several credentials: multi-tenant
-products where each tenant brings a key, separate dev/staging/prod projects, multi-region
-Azure OpenAI deployments, paid-to-backup failover chains. Whether a particular set of keys
-may be pooled is governed by each provider's terms. Nothing here makes a quota larger.
+This is for apps that legitimately hold several keys: one per tenant, separate dev and prod
+projects, multiple Azure OpenAI deployments, a paid key with a free backup. Check your
+provider's terms before pooling keys. Nothing here makes a quota bigger.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT
