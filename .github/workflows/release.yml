@@ -12,6 +12,10 @@ jobs:
   publish:
     runs-on: ubuntu-latest
 
+    permissions:
+      id-token: write   # required to mint the OIDC token NuGet trusted publishing exchanges
+      contents: write   # required to create the GitHub release
+
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,10 +43,18 @@ jobs:
           -p:Version=${{ steps.version.outputs.value }}
           --output ./artifacts
 
+      # Trusted publishing: this exchanges the workflow's OIDC token for a short-lived
+      # NuGet key. No long-lived secret is stored in the repository.
+      - name: Authenticate to NuGet
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: PhamMinhPhuc
+
       - name: Push to NuGet
         run: >
           dotnet nuget push "./artifacts/*.nupkg"
-          --api-key ${{ secrets.NUGET_API_KEY }}
+          --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
           --source https://api.nuget.org/v3/index.json
           --skip-duplicate
 
