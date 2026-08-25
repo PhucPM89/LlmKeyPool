@@ -199,6 +199,16 @@ Assert.Equal(KeyStatus.Available, pool.Inspect()[0].Status);
 
 123 tests covering day-long windows and DST transitions run in about 250 ms.
 
+## Samples
+
+Two runnable samples in [samples/](samples/), both working against a stub provider so they
+need no API key and no network:
+
+- **Worker** — batch job that deliberately runs the pool dry, showing rotation, a revoked key
+  being disabled, and `EarliestAvailableAt` telling the job when to wake up.
+- **API** — minimal API exposing `GET /keypool` for key health and returning `503` with a
+  `Retry-After` header when every key is cooling.
+
 ## What this is not
 
 It does not send requests or parse responses. Your provider SDK does that. It does not retry

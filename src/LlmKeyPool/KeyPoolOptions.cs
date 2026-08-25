@@ -60,6 +60,12 @@ public sealed class KeyPoolOptions
     /// <summary>
     /// Whether health is written back to <see cref="StateStore"/> after each recorded outcome.
     /// </summary>
+    /// <remarks>
+    /// Best effort: the write is fire-and-forget so that recording an outcome never blocks the
+    /// caller on I/O. A process that exits immediately after its last request can therefore lose
+    /// that final write. Call <see cref="IKeyPool.SaveStateAsync"/> and await it during shutdown
+    /// when the last cooldown matters, which for a batch job it usually does.
+    /// </remarks>
     public bool AutoSaveState { get; set; }
 
     /// <summary>Adds one key.</summary>

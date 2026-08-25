@@ -12,11 +12,13 @@
     <Description>A provider-agnostic API key pool for .NET: rotation, quota-aware cooldown, per-key concurrency limits, health tracking and durable state. Keeps requests flowing across many LLM API keys when one is rate limited. Composes with Polly rather than replacing it.</Description>
     <PackageTags>llm;ai;openai;gemini;anthropic;api-key;key-rotation;rate-limit;quota;resilience;failover;load-balancing</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
     <Version>0.2.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../assets/icon.png" Pack="true" PackagePath="/" />
   </ItemGroup>
 
   <!-- Detect accidental breaking changes against the last shipped package. -->
