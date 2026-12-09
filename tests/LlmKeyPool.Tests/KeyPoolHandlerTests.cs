@@ -210,6 +210,51 @@ public class KeyPoolHandlerTests
     }
 
     [Fact]
+    public async Task Query_string_placement_replaces_an_existing_parameter_of_the_same_name()
+    {
+        var stub = new StubHandler(_ => Ok());
+        using var client = BuildClient(out _, stub, o => o.Placement = KeyPlacement.QueryString("key"));
+
+        using var response = await client.GetAsync("/v1/chat?alt=sse&key=stale-key");
+
+        var query = stub.Requests[0].RequestUri!.Query;
+        Assert.Contains("alt=sse", query, StringComparison.Ordinal);
+        Assert.Contains("key=test-key-1", query, StringComparison.Ordinal);
+        Assert.DoesNotContain("stale-key", query, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Per_request_rent_options_can_filter_keys_by_tag()
+    {
+        var stub = new StubHandler(_ => Ok());
+        var (pool, _) = TestPool.Create(keyCount: 0, options =>
+        {
+            options.AddKey(new ApiKey("paid-key-00000000000000")
+            {
+                Tags = new Dictionary<string, string> { ["tier"] = "paid" },
+            });
+            options.AddKey(new ApiKey("free-key-00000000000000")
+            {
+                Tags = new Dictionary<string, string> { ["tier"] = "free" },
+            });
+        });
+
+        using var handler = new KeyPoolHandler(pool, new KeyPoolHandlerOptions
+        {
+            Placement = KeyPlacement.Header("x-api-key"),
+        }) { InnerHandler = stub };
+
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://provider.test") };
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/chat");
+        request.Options.Set(KeyPoolHandlerOptions.RentOptionsKey, new RentOptions { RequireTag = "tier=paid" });
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("paid-key-00000000000000", stub.KeysSeen("x-api-key").Single());
+    }
+
+    [Fact]
     public async Task Custom_placement_runs_the_supplied_delegate()
     {
         var stub = new StubHandler(_ => Ok());

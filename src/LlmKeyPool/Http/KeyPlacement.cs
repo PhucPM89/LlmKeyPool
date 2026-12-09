@@ -81,9 +81,28 @@ public abstract class KeyPlacement
 
             var builder = new UriBuilder(uri);
             var existing = builder.Query.TrimStart('?');
-            var pair = $"{Uri.EscapeDataString(_name)}={Uri.EscapeDataString(key.Value)}";
+            var escapedName = Uri.EscapeDataString(_name);
+            var pair = $"{escapedName}={Uri.EscapeDataString(key.Value)}";
 
-            builder.Query = existing.Length == 0 ? pair : $"{existing}&{pair}";
+            // Strip any prior occurrence of the parameter so a retried or pre-tagged URI never
+            // carries two keys at once.
+            var kept = new List<string>();
+            if (existing.Length > 0)
+            {
+                foreach (var segment in existing.Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var eq = segment.IndexOf('=');
+                    var rawName = eq < 0 ? segment : segment[..eq];
+                    var decodedName = Uri.UnescapeDataString(rawName);
+                    if (!string.Equals(decodedName, _name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        kept.Add(segment);
+                    }
+                }
+            }
+
+            kept.Add(pair);
+            builder.Query = string.Join('&', kept);
             request.RequestUri = builder.Uri;
         }
     }

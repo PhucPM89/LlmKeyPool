@@ -10,6 +10,10 @@ public class ProviderSignalsTests
     [InlineData("6m0s", 360)]
     [InlineData("1h2m3s", 3723)]
     [InlineData("2h30m0s", 9000)]
+    [InlineData("5m", 300)]
+    [InlineData("2h", 7200)]
+    [InlineData("1h30m", 5400)]
+    [InlineData("1m500ms", 60.5)]
     public void TryParseDuration_reads_go_style_durations(string text, double expectedSeconds)
     {
         Assert.True(ProviderSignals.TryParseDuration(text, out var duration));
@@ -26,6 +30,8 @@ public class ProviderSignalsTests
     [Theory]
     [InlineData("Please retry in 58.09s.", 58.09)]
     [InlineData("Rate limit reached. Please try again in 3m50.688s.", 230.688)]
+    [InlineData("Please retry in 250ms.", 0.25)]
+    [InlineData("Please try again in 5m.", 300)]
     public void TryParseRetryHint_reads_the_wait_providers_embed_in_error_text(string message, double expectedSeconds)
     {
         Assert.True(ProviderSignals.TryParseRetryHint(message, out var delay));
@@ -103,7 +109,10 @@ public class ProviderSignalsTests
     [Theory]
     [InlineData("Blocked by safety settings", true)]
     [InlineData("finish_reason: content_filter", true)]
+    [InlineData("Request violates our usage policy", true)]
     [InlineData("Rate limit reached", false)]
+    [InlineData("Request blocked by rate limit", false)]
+    [InlineData("Key violates project quota", false)]
     public void IsContentRefusal_separates_policy_refusals_from_quota_failures(string message, bool expected)
     {
         Assert.Equal(expected, ProviderSignals.IsContentRefusal(message));

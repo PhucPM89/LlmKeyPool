@@ -114,7 +114,7 @@ app.MapPost("/keypool/{keyId}/reinstate", (string keyId, IKeyPoolProvider pools)
 {
     // Disabling is permanent by design, so bringing a key back is an explicit operator action
     // taken after the credential itself has been fixed.
-    var pool = (KeyPool)pools.Get("gemini");
+    var pool = pools.Get("gemini");
     return pool.Reinstate(keyId) ? Results.NoContent() : Results.NotFound();
 });
 

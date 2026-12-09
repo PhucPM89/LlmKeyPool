@@ -37,12 +37,18 @@ jobs:
 
       # The daily-reset logic depends on IANA zone ids, which resolve differently on
       # Windows than on Linux. Both runners exist to keep that path honest.
+      # Linux runners also have Docker available, so real Redis Lua CRDT integration tests run there.
       - name: Test
+        env:
+          LLMKEYPOOL_REDIS_INTEGRATION: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
         run: dotnet test --configuration Release --no-build --verbosity normal
 
       - name: Pack
         if: matrix.os == 'ubuntu-latest'
-        run: dotnet pack src/LlmKeyPool/LlmKeyPool.csproj --configuration Release --no-build --output ./artifacts
+        run: |
+          dotnet pack src/LlmKeyPool/LlmKeyPool.csproj --configuration Release --no-build --output ./artifacts
+          dotnet pack src/LlmKeyPool.Extensions.AI/LlmKeyPool.Extensions.AI.csproj --configuration Release --no-build --output ./artifacts
+          dotnet pack src/LlmKeyPool.Redis/LlmKeyPool.Redis.csproj --configuration Release --no-build --output ./artifacts
 
       - name: Upload package
         if: matrix.os == 'ubuntu-latest'

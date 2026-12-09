@@ -85,7 +85,9 @@ public class KeyPoolDiagnosticsTests
 
         await Assert.ThrowsAsync<NoKeyAvailableException>(async () => await pool.RentAsync());
 
-        Assert.Equal(1, failures.GetMeasurementSnapshot().EvaluateAsCounter());
+        var measurement = Assert.Single(failures.GetMeasurementSnapshot());
+        Assert.Equal(1, measurement.Value);
+        Assert.Equal("all_cooling", measurement.Tags["reason"]);
     }
 
     [Fact]

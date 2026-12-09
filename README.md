@@ -4,224 +4,148 @@
 [![NuGet](https://img.shields.io/nuget/v/LlmKeyPool.svg)](https://www.nuget.org/packages/LlmKeyPool)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-If your app holds more than one LLM API key, something has to decide which key each
-request uses and which keys are currently rate limited. This is that piece.
+In-process **LLM capacity, credential, and multi-region deployment control plane** for .NET 8 and 9.
+
+When a .NET service runs across multiple Azure OpenAI regions, Provisioned Throughput (PTU) + Pay-As-You-Go spillover deployments, per-tenant keys, or multi-project API quotas, something has to decide **which credential/endpoint handles each request**, **how to protect prompt-cache locality**, and **when a budget actually resets**. This is that piece — zero sidecar proxy, Native AOT compatible, composable with Polly and `Microsoft.Extensions.AI`.
+
+## Packages
+
+| Package | What it does |
+|---|---|
+| **`LlmKeyPool`** | Core quota-aware pool, proactive `200 OK` rate-limit steering, per-model scopes, shared `QuotaGroup`, priority spillover, client-side `KeyBudget`, Bounded-Load Rendezvous Hashing, adaptive TTFT P2C, streaming-safe `HttpClient` handler, file persistence, OpenTelemetry. |
+| **`LlmKeyPool.Extensions.AI`** | First-class `Microsoft.Extensions.AI` integration (`IChatClient` & `IEmbeddingGenerator`): cached per-credential clients, pre-commit streaming rotation, true TTFT tracking, automatic `UsageDetails` token accounting, automatic prompt-cache affinity, passive `RateLimitTelemetryHandler`. |
+| **`LlmKeyPool.Redis`** | Hybrid local-first CRDT cluster coordinator: `<1 µs` local `RentAsync()`, atomic Redis Lua Max-Register / LWW merges, Pub/Sub fanout, periodic anti-entropy reconciliation, fail-open resilience. |
 
 ```bash
 dotnet add package LlmKeyPool
+dotnet add package LlmKeyPool.Extensions.AI   # optional: Microsoft.Extensions.AI (IChatClient)
+dotnet add package LlmKeyPool.Redis           # optional: multi-node Kubernetes / Redis CRDT sync
 ```
 
-## The problem
-
-I hit this building a batch translation pipeline. Ten Gemini keys, a hundred thousand
-chapters to push through them. The first version retried on 429 with exponential backoff
-and got nowhere, because a key that returned "quota exceeded: requests per day" is not
-going to succeed 8 seconds later. It needs to sit out until Google's daily reset, and the
-request needs a different key right now.
-
-That turns out to be a different job from retrying:
+## Why retrying on the same credential fails
 
 ```
-retry-only:   key A → 429 → 1s → 429 → 2s → 429 → 4s → 429 → give up
-key pool:     key A → 429 "RPD" → cool A until 00:00 PT → key B → 200
+retry-only:   endpoint A → 429 RPD → 1s → 429 → 2s → 429 → give up
+key pool:     endpoint A → 429 RPD (model: gpt-4o) → cool (A, gpt-4o) until reset → endpoint B → 200
 ```
 
-Polly does the first job well. It has no opinion about credentials, which is correct for
-Polly and leaves this gap. The two compose: the pool picks the key, Polly wraps the call.
+Polly answers *"this call failed — how should I retry it?"*. `LlmKeyPool` answers *"which credential/region should carry this call right now, how much headroom does it have left, and how do we preserve KV/prompt cache?"*. The two compose cleanly.
 
-## Usage
+## Usage with `Microsoft.Extensions.AI` (`IChatClient`)
 
-Register a pool:
+```csharp
+builder.Services.AddLlmKeyPool("openai-prod", pool =>
+{
+    pool.Provider = "openai";
+    pool.FailurePolicy = KeyFailurePolicies.OpenAI;
+    pool.Selector = KeySelectors.BoundedAffinity();   // keeps prompt caches warm, spills bursts cleanly
+    pool.MaxConcurrencyPerKey = 16;
+    pool.DefaultMaxSlotWait = TimeSpan.FromSeconds(2);
+
+    // Primary PTU deployment (Priority 0) with automatic spillover to backup region (Priority 1)
+    pool.AddKey(new ApiKey(config["Azure:EastUsKey"]!)
+    {
+        Endpoint = new Uri("https://eastus.openai.azure.com/openai/deployments/gpt4o/"),
+        Priority = 0,
+    });
+    pool.AddKey(new ApiKey(config["Azure:SwedenKey"]!)
+    {
+        Endpoint = new Uri("https://swedencentral.openai.azure.com/openai/deployments/gpt4o/"),
+        Priority = 1,
+    });
+});
+
+builder.Services
+    .AddPooledChatClient("openai-prod", (_, key) => CreateSdkChatClient(key))
+    .UseFunctionInvocation()
+    .UseOpenTelemetry();
+```
+
+`PooledChatClient` automatically:
+- Uses `ChatOptions.ModelId` as the per-model `Scope` (so exhausting `gpt-4o` leaves `gpt-4o-mini` usable on the same credential).
+- Derives `AffinityKey` from `ChatOptions.ConversationId` or a stable hash of `ChatOptions.Instructions` / system messages + tool schemas so multi-turn agents hit warm prompt caches.
+- Rotates on `429` / `5xx` **before the first streaming token arrives**, records true **TTFT** on the first content chunk, holds the concurrency lease until the `IAsyncEnumerable<ChatResponseUpdate>` finishes, and reports `UsageDetails` token counts back to the pool.
+
+## Usage with `HttpClient`
 
 ```csharp
 builder.Services.AddLlmKeyPool("gemini", pool =>
 {
     pool.Provider = "gemini";
-    pool.AddKeys(builder.Configuration["Gemini:ApiKeys"]!);   // CSV, newlines or semicolons
+    pool.AddKeys(builder.Configuration["Gemini:ApiKeys"]!);
     pool.FailurePolicy = KeyFailurePolicies.Gemini;
-    pool.Selector = KeySelectors.LeastRecentlyUsed;
+    pool.Selector = KeySelectors.Adaptive;
     pool.MaxConcurrencyPerKey = 4;
+    pool.DefaultKeyBudget = new KeyBudget { RequestsPerMinute = 15, TokensPerDay = 1_000_000 };
 });
-```
 
-Then hook it to an `HttpClient` and you are done. Every request gets a key, and a rate
-limited response is retried on a different one:
-
-```csharp
 builder.Services.AddHttpClient("gemini", c => c.BaseAddress = new Uri("https://generativelanguage.googleapis.com/v1beta/"))
     .AddLlmKeyPool("gemini", o =>
     {
         o.Placement = KeyPlacement.Header("x-goog-api-key");   // or BearerToken(), QueryString("key")
         o.MaxKeyAttempts = 3;
     })
-    .AddStandardResilienceHandler();   // optional: Polly, inside each key attempt
+    .AddStandardResilienceHandler();
 ```
 
-Calling code does not change and does not know the pool exists:
+`KeyPoolHandler` reads proactive rate-limit headers (`x-ratelimit-*`, `anthropic-ratelimit-*`) on **`200 OK`** responses, supports per-key `Endpoint` rewriting for multi-region deployments, caps request-body replay buffering (`MaxBufferedRequestBodyBytes`), and keeps concurrency slots reserved until SSE streaming responses reach EOF or are disposed.
 
-```csharp
-var response = await http.PostAsJsonAsync("models/gemini-2.5-flash:generateContent", body, ct);
-```
+## Quota Intelligence
 
-The handler returns the last failed response instead of throwing, which is what you expect
-from `HttpClient`. Note that with `MaxKeyAttempts > 1` the request body is buffered so it
-can be replayed on the next key.
+Built-in profiles ship for **`Generic`**, **`Gemini`**, **`OpenAI`**, **`Anthropic`**, and **`Groq`** (or combine them in one pool with `CompositeFailurePolicy`):
 
-### Driving the pool yourself
+- **Proactive `200 OK` steering:** Tracks `RequestsRemaining`, `TokensRemaining`, and Anthropic's separate `InputTokensRemaining` / `OutputTokensRemaining` with automatic window expiration. When any remaining count hits `0`, the key proactively soft-cools until reset before the next caller hits a `429`.
+- **Per-minute vs. Per-day vs. Unknown:** Minute hints (`Retry-After`, reset headers, embedded text) are trusted precisely; day-class limits wait for the provider's real reset clock (e.g., midnight `America/Los_Angeles` with DST handling for Gemini); unnamed `429`s escalate conservatively.
+- **Per-model `Scope` & shared `QuotaGroup`:** Cool down `(key, model)` independently, or link keys under the same GCP Project / OpenAI Org (`QuotaGroup`) so sibling keys do not repeatedly hit the same exhausted project quota.
+- **Billing, spend limits & overload:** `401`, `402`, `insufficient_quota`, and Anthropic's `enforced_spend_limit_reached` disable the credential; `529 overloaded_error` applies a short backoff; `400`/`404` fail fast without burning the pool.
+- **Half-open recovery & jitter:** Keys leaving long cooldowns admit a single probe request before unlocking full concurrency, with jittered wake-ups to prevent thundering herds.
 
-If you are not on `HttpClient`, or you want control over what counts as a failure:
+## Selection Strategies
 
-```csharp
-var text = await pool.ExecuteAsync(async (lease, ct) =>
-{
-    using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-    {
-        Content = JsonContent.Create(payload),
-    };
-    request.Headers.Add("x-goog-api-key", lease.Key.Value);
+| Selector | Best for |
+|---|---|
+| `KeySelectors.RoundRobin` | Even spread across homogeneous keys (default). |
+| `KeySelectors.WeightedRoundRobin` | Proportional traffic according to `ApiKey.Weight`. |
+| `KeySelectors.LeastRecentlyUsed` | Spacing out requests on RPM-limited credentials. |
+| `KeySelectors.LeastLoaded` | Balancing active in-flight concurrency. |
+| `KeySelectors.MostHeadroom` | Steering toward credentials with the highest remaining rate-limit headroom. |
+| `KeySelectors.Affinity` | Pure Rendezvous Hashing (HRW) for maximum prompt-cache stickiness. |
+| `KeySelectors.BoundedAffinity(1.25)` | Bounded-Load HRW: preserves prompt caches while spilling hot-tenant bursts onto the next HRW candidate. |
+| `KeySelectors.Adaptive` | Power-of-Two-Choices combining `InFlight`, decayed EWMA TTFT latency, and live rate-limit headroom. |
 
-    using var response = await http.SendAsync(request, ct);
+## Multi-Node Cluster Sync (`LlmKeyPool.Redis`) & Durability
 
-    if (!response.IsSuccessStatusCode)
-    {
-        var body = await response.Content.ReadAsStringAsync(ct);
-        lease.ReportFailure(response, body);
-        response.EnsureSuccessStatusCode();   // throwing is what triggers the rotation
-    }
+- **Single-process restarts:** `pool.PersistTo(new FileKeyStateStore("state/keys.json"))` writes secret-free fingerprint snapshots atomically (including scoped cooldowns) via coalesced single-flight writes.
+- **Multi-pod clusters:** `pool.CoordinateWith(new RedisKeyPoolCoordinator(redis))` keeps `RentAsync()` 100% local in-memory while replicating cooldowns (Max-Register CRDT) and disables/reinstates (LWW-Register) across pods via an atomic Redis Lua script, Pub/Sub invalidation, and periodic anti-entropy sync — failing open if Redis is unavailable.
+- **Hot-reload & operations:** Call `pool.UpdateKeys(freshKeys)` to add/remove/update credentials without restart; call `pool.Disable(keyId)` / `pool.Reinstate(keyId)` directly on `IKeyPool`; expose `pool.Inspect()` safely (fingerprints only, never secrets).
 
-    var result = await response.Content.ReadFromJsonAsync<Result>(ct);
-    lease.ReportSuccess(result!.Usage.TotalTokens);
-    return result.Text;
-}, cancellationToken: ct);
-```
+## Performance (BenchmarkDotNet, .NET 9 X64 RyuJIT)
 
-If the delegate throws, the pool classifies the error, cools the key for however long that
-particular failure warrants, and runs the delegate again on the next key. Returning a value
-ends the call, so throw when you want to rotate.
+Measured with `benchmarks/LlmKeyPool.Benchmarks` (full `RentAsync` + `DisposeAsync` round-trip):
 
-Pass the response body if you have it. For several providers the quota dimension only
-appears in the error text, and without it every 429 looks the same.
+| Strategy | 5 keys (Mean / Alloc) | 50 keys (Mean / Alloc) |
+|---|---|---|
+| `KeySelectors.RoundRobin` | **324 ns** / 194 B | **523 ns** / 199 B |
+| `KeySelectors.LeastLoaded` | **382 ns** / 376 B | **2.88 µs** / 1,816 B |
+| `KeySelectors.BoundedAffinity()` | **557 ns** / 376 B | **3.44 µs** / 1,816 B |
+| `KeySelectors.Adaptive` (P2C + EWMA) | **650 ns** / 440 B | **3.28 µs** / 2,240 B |
 
-## What it does with a 429
+## Observability & Testing
 
-Most of the value is here, in `IKeyFailurePolicy`. The order is: `Retry-After` if present,
-then provider reset headers, then a wait hint in the error text, then a default for whichever
-dimension the message named.
+Emits OpenTelemetry metrics and traces under `KeyPoolTelemetry.Name` (`"LlmKeyPool"`), keeping all metric tags strictly low-cardinality (`pool`, `quota_class`, `reason`) and placing `llmkeypool.key.id` on trace spans.
 
-The dimensions are treated differently on purpose:
-
-* **Per minute.** Trust the provider's number. When Gemini says "Please retry in 12.5s" that
-  is accurate and rounding it up to a minute wastes the key.
-* **Per day.** Ignore a short hint and wait for the actual reset. `Retry-After: 30` on a
-  spent daily budget is wrong, and Gemini's daily quota resets at midnight *Pacific*, not
-  UTC and not your local time.
-* **Not stated.** Start conservative and double on a streak. Guessing short here is how you
-  end up hammering a dead key every 60 seconds for an hour.
-
-Other cases: `insufficient_quota` disables the key instead of cooling it, because waiting
-does not refill a prepaid balance. `401` disables. A quota-shaped `403` cools, since some
-providers report a spent budget that way. `5xx` and transport faults rotate without blaming
-the key. `400` and `404` fail immediately, because a malformed request fails the same way on
-every key and there is no reason to burn the pool rediscovering your own bug.
-
-Profiles ship for `Generic`, `Gemini` and `OpenAI`. Write your own with `QuotaPolicyProfile`,
-or mix providers in one pool with `CompositeFailurePolicy`.
-
-## Picking a key
-
-`KeySelectors.RoundRobin` is the default. `LeastRecentlyUsed` spaces out hits on any one key,
-which is what you want against RPM-limited free tiers. `LeastLoaded` goes by in-flight count.
-
-One implementation note, because I got it wrong the first time: the round-robin cursor is
-reserved when the candidate order is built, not when a response comes back. If you advance
-it on completion, every concurrent caller reads the same value before any response lands and
-they all pile onto the same key while the rest of the pool sits idle.
-
-## Looking at the pool
-
-```csharp
-app.MapGet("/keypool", (IKeyPoolProvider pools) => pools.Get("gemini").Inspect());
-```
-
-```
-key           status     quota   resumes in   ok/err   tokens
-AIza~4f2c1d9a cooling    RPD     6h 12m       412/3    1.2M
-AIza~9a30bb17 cooling    TPM     18s          388/1    980K
-AIza~7c1e0d55 available  -       -            401/0    1.1M
-AQ.A~d1b93f60 disabled   Auth    -            0/1      0
-```
-
-Keys are identified by a fingerprint: four characters of prefix, enough to tell the provider
-apart, plus a hash. `KeyState` has no secret in it and `ApiKey.ToString()` is masked, so a
-status endpoint or a stray log line cannot leak a credential.
-
-## Keeping state across restarts
-
-A cooldown that lasts until tomorrow is useless if a redeploy wipes it, since the next
-request walks straight back into an empty budget.
-
-```csharp
-pool.PersistTo(new FileKeyStateStore("state/gemini-keys.json"));
-```
-
-Snapshots are keyed by fingerprint and carry no key material, so the file is safe on a
-mounted volume. Writes land on a temp file and are moved into place, so a crash mid-write
-leaves the previous snapshot intact. Restoring can extend a cooldown but never shorten one.
-
-A Redis store for sharing health across processes is next.
-
-## Metrics and traces
-
-The pool emits under the meter and activity source `LlmKeyPool`:
-
-```csharp
-builder.Services.AddOpenTelemetry()
-    .WithMetrics(m => m.AddMeter(KeyPoolTelemetry.Name))
-    .WithTracing(t => t.AddSource(KeyPoolTelemetry.Name));
-```
-
-Counters for rents, cooldowns (tagged by quota class) and disables, a histogram of how long
-a rent waited, and gauges for available keys and in-flight requests. Key ids stay out of
-metric tags, since 50 keys would mean 50 time series per instrument. The id goes on the
-trace span instead.
-
-## Testing
-
-Every time calculation goes through `TimeProvider`, so tests drive the clock instead of
-sleeping:
-
-```csharp
-var time = new FakeTimeProvider(start);
-// cool a key for 8 hours
-time.Advance(TimeSpan.FromHours(8));
-Assert.Equal(KeyStatus.Available, pool.Inspect()[0].Status);
-```
-
-123 tests covering day-long windows and DST transitions run in about 250 ms.
+Every clock calculation goes through `TimeProvider`, so **182 deterministic tests** (plus Testcontainers Redis 7 Lua integration tests on Linux CI) covering 24-hour windows, DST transitions, CRDT convergence, streaming leases, and concurrent bursts run in under half a second on both `.NET 8` and `.NET 9`.
 
 ## Samples
 
-Two runnable samples in [samples/](samples/), both working against a stub provider so they
-need no API key and no network:
+Three runnable offline samples in [samples/](samples/):
+- **MEAI** (`LlmKeyPool.Sample.MEAI`) — `Microsoft.Extensions.AI` (`IChatClient`) with multi-region Azure OpenAI PTU + PAYG spillover, `BoundedAffinity` prompt-cache routing, streaming failover, and per-model scope isolation.
+- **Worker** (`LlmKeyPool.Sample.Worker`) — batch pipeline demonstrating rotation, revoked-key disabling, and `EarliestAvailableAt` scheduling.
+- **API** (`LlmKeyPool.Sample.Api`) — minimal API exposing `GET /keypool`, `POST /keypool/{keyId}/reinstate`, and `503` + `Retry-After` backpressure.
 
-- **Worker** — batch job that deliberately runs the pool dry, showing rotation, a revoked key
-  being disabled, and `EarliestAvailableAt` telling the job when to wake up.
-- **API** — minimal API exposing `GET /keypool` for key health and returning `503` with a
-  `Retry-After` header when every key is cooling.
+## On Quotas
 
-## What this is not
-
-It does not send requests or parse responses. Your provider SDK does that. It does not retry
-inside a single key, since Polly already does. It does not track cost or route between
-models. It is a library, not a gateway process.
-
-Requires .NET 8 or 9. Only depends on `Microsoft.Extensions.*` abstractions.
-
-## On quotas
-
-This is for apps that legitimately hold several keys: one per tenant, separate dev and prod
-projects, multiple Azure OpenAI deployments, a paid key with a free backup. Check your
-provider's terms before pooling keys. Nothing here makes a quota bigger.
+Always respect your provider's Terms of Service. Pooling is intended for legitimate multi-region deployments, multi-tenant isolation, PTU + PAYG spillover, and multi-project enterprise quotas.
 
 ## License
 

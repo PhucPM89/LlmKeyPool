@@ -30,17 +30,11 @@ public static partial class ProviderSignals
             return false;
         }
 
-        // "88ms" must not be read as 88 minutes followed by a stray "s".
-        if (match.Groups["ms"].Success)
-        {
-            duration = TimeSpan.FromMilliseconds(ParseNumber(match.Groups["ms"].Value));
-            return duration > TimeSpan.Zero;
-        }
-
         var total =
             TimeSpan.FromHours(ParseNumber(match.Groups["h"].Value)) +
             TimeSpan.FromMinutes(ParseNumber(match.Groups["m"].Value)) +
-            TimeSpan.FromSeconds(ParseNumber(match.Groups["s"].Value));
+            TimeSpan.FromSeconds(ParseNumber(match.Groups["s"].Value)) +
+            TimeSpan.FromMilliseconds(ParseNumber(match.Groups["ms"].Value));
 
         duration = total;
         return duration > TimeSpan.Zero;
@@ -161,7 +155,7 @@ public static partial class ProviderSignals
     }
 
     /// <summary>
-    /// Detects a refusal on content-policy grounds, which no amount of key rotation fixes.
+    /// Detects a refusal on content-policy grounds, which should not penalise the credential.
     /// </summary>
     public static bool IsContentRefusal(string? message) =>
         !string.IsNullOrWhiteSpace(message) && ContentPolicyPattern().IsMatch(message);
@@ -199,18 +193,116 @@ public static partial class ProviderSignals
         return now.AddDays(1);
     }
 
+    /// <summary>
+    /// Parses proactive rate-limit headroom from provider response headers (OpenAI
+    /// <c>x-ratelimit-*</c> and Anthropic <c>anthropic-ratelimit-*</c>).
+    /// </summary>
+    public static bool TryParseRateLimitFeedback(
+        IReadOnlyDictionary<string, string>? headers,
+        DateTimeOffset now,
+        out RateLimitFeedback feedback)
+    {
+        feedback = default!;
+        if (headers is null || headers.Count == 0)
+        {
+            return false;
+        }
+
+        var reqLimit = TryReadLong(headers, "x-ratelimit-limit-requests", "anthropic-ratelimit-requests-limit");
+        var reqRemaining = TryReadLong(headers, "x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining");
+        var reqReset = TryReadReset(headers, now, "x-ratelimit-reset-requests", "anthropic-ratelimit-requests-reset");
+
+        var tokLimit = TryReadLong(headers, "x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit");
+        var tokRemaining = TryReadLong(headers, "x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining");
+        var tokReset = TryReadReset(headers, now, "x-ratelimit-reset-tokens", "anthropic-ratelimit-tokens-reset");
+
+        var inTokLimit = TryReadLong(headers, "anthropic-ratelimit-input-tokens-limit");
+        var inTokRemaining = TryReadLong(headers, "anthropic-ratelimit-input-tokens-remaining");
+        var inTokReset = TryReadReset(headers, now, "anthropic-ratelimit-input-tokens-reset");
+
+        var outTokLimit = TryReadLong(headers, "anthropic-ratelimit-output-tokens-limit");
+        var outTokRemaining = TryReadLong(headers, "anthropic-ratelimit-output-tokens-remaining");
+        var outTokReset = TryReadReset(headers, now, "anthropic-ratelimit-output-tokens-reset");
+
+        if (reqLimit is null && reqRemaining is null && reqReset is null &&
+            tokLimit is null && tokRemaining is null && tokReset is null &&
+            inTokLimit is null && inTokRemaining is null && inTokReset is null &&
+            outTokLimit is null && outTokRemaining is null && outTokReset is null)
+        {
+            return false;
+        }
+
+        feedback = new RateLimitFeedback
+        {
+            RequestsLimit = reqLimit,
+            RequestsRemaining = reqRemaining,
+            RequestsResetAt = reqReset,
+            TokensLimit = tokLimit,
+            TokensRemaining = tokRemaining,
+            TokensResetAt = tokReset,
+            InputTokensLimit = inTokLimit,
+            InputTokensRemaining = inTokRemaining,
+            InputTokensResetAt = inTokReset,
+            OutputTokensLimit = outTokLimit,
+            OutputTokensRemaining = outTokRemaining,
+            OutputTokensResetAt = outTokReset,
+        };
+        return true;
+    }
+
+    private static long? TryReadLong(IReadOnlyDictionary<string, string> headers, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (headers.TryGetValue(name, out var raw) &&
+                long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) &&
+                parsed >= 0)
+            {
+                return parsed;
+            }
+        }
+
+        return null;
+    }
+
+    private static DateTimeOffset? TryReadReset(
+        IReadOnlyDictionary<string, string> headers,
+        DateTimeOffset now,
+        params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!headers.TryGetValue(name, out var raw) || string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            if (TryParseDuration(raw, out var duration))
+            {
+                return now + duration;
+            }
+
+            if (TryParseResetTimestamp(raw, now, out var until))
+            {
+                return now + until;
+            }
+        }
+
+        return null;
+    }
+
     private static double ParseNumber(string value) =>
         string.IsNullOrEmpty(value)
             ? 0
             : double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
 
     [GeneratedRegex(
-        @"(?:(?<h>\d+(?:\.\d+)?)h)?(?:(?<m>\d+(?:\.\d+)?)m(?!s))?(?:(?<s>\d+(?:\.\d+)?)s)|(?<ms>\d+(?:\.\d+)?)ms",
+        @"(?=\d+(?:\.\d+)?(?:h|ms|m|s))(?:(?<h>\d+(?:\.\d+)?)h)?(?:(?<m>\d+(?:\.\d+)?)m(?!s))?(?:(?<s>\d+(?:\.\d+)?)s)?(?:(?<ms>\d+(?:\.\d+)?)ms)?",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DurationPattern();
 
     [GeneratedRegex(
-        @"(?:retry|try again|retry after|available again)\s*(?:in|after)?\s*(?<d>\d+(?:\.\d+)?(?:h|m|s|ms)(?:\d+(?:\.\d+)?(?:m|s|ms))*)",
+        @"(?:retry|try again|retry after|available again)\s*(?:in|after)?\s*(?<d>\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex RetryHintPattern();
 
@@ -235,12 +327,12 @@ public static partial class ProviderSignals
     private static partial Regex ConcurrencyPattern();
 
     [GeneratedRegex(
-        @"insufficient_quota|insufficient quota|exceeded your current quota|billing|credit|payment required|out of credits",
+        @"insufficient_quota|insufficient quota|exceeded your current quota|billing|credit|payment required|out of credits|enforced_spend_limit_reached|spend[_ ]limit",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex BillingPattern();
 
     [GeneratedRegex(
-        @"content[_ ]filter|safety|harm_category|blocked by|prohibited content|violates",
+        @"content[_ ]filter|safety|harm_category|prohibited content|blocked by (?:safety|content|moderation|policy)|violates (?:our |the )?(?:usage |content |safety )?(?:polic|guideline|terms)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ContentPolicyPattern();
 }

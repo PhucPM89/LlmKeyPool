@@ -39,6 +39,30 @@ public sealed class ApiKey : IEquatable<ApiKey>
     /// <summary>Provider discriminator, used by <see cref="Policies.CompositeFailurePolicy"/> to pick a policy.</summary>
     public string? Provider { get; init; }
 
+    /// <summary>
+    /// Shared quota boundary (for example a Google Cloud project or OpenAI organization). When one
+    /// key in a group enters a quota cooldown, sibling keys sharing the same group cool down with it.
+    /// </summary>
+    public string? QuotaGroup { get; init; }
+
+    /// <summary>
+    /// Optional base endpoint URI associated with this credential, for pooling across distinct
+    /// regional deployments (such as multi-region Azure OpenAI endpoints).
+    /// </summary>
+    public Uri? Endpoint { get; init; }
+
+    /// <summary>
+    /// Tier priority for spillover routing. Lower values are preferred first (for example,
+    /// <c>0</c> for primary PTU/paid capacity and <c>1</c> for backup capacity). Defaults to <c>0</c>.
+    /// </summary>
+    public int Priority { get; init; }
+
+    /// <summary>
+    /// Optional client-side rate and token budget enforced locally on this key. Overrides
+    /// <see cref="KeyPoolOptions.DefaultKeyBudget"/> when set.
+    /// </summary>
+    public KeyBudget? Budget { get; init; }
+
     /// <summary>Relative share of traffic for weighted selection. Must be positive.</summary>
     public int Weight
     {

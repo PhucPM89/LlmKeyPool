@@ -20,6 +20,18 @@ public interface IKeyLease : IAsyncDisposable
     /// <param name="tokensUsed">Tokens consumed, if the provider reported them.</param>
     void ReportSuccess(long tokensUsed = 0);
 
+    /// <summary>
+    /// Records success along with proactive rate-limit headroom reported by the provider on the
+    /// response headers.
+    /// </summary>
+    void ReportSuccess(long tokensUsed, RateLimitFeedback? rateLimit) => ReportSuccess(tokensUsed);
+
+    /// <summary>
+    /// Marks the arrival of the first token (TTFT) on a streaming call so adaptive latency
+    /// tracking measures time-to-first-token rather than total generation duration.
+    /// </summary>
+    void RecordFirstToken() { }
+
     /// <summary>Classifies <paramref name="exception"/> through the pool's policy and applies the verdict.</summary>
     KeyVerdict ReportFailure(Exception exception);
 
@@ -78,4 +90,10 @@ public interface IKeyPool
 
     /// <summary>Writes the current snapshot to the configured <see cref="Storage.IKeyStateStore"/>.</summary>
     ValueTask SaveStateAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Re-enables a key that was disabled or is cooling.</summary>
+    bool Reinstate(string keyId) => false;
+
+    /// <summary>Withdraws a key from service until explicitly reinstated.</summary>
+    bool Disable(string keyId, string? reason = null) => false;
 }

@@ -38,6 +38,28 @@ public static class KeyFailurePolicies
         DailyCooldown = TimeSpan.FromHours(1),
     });
 
+    /// <summary>
+    /// Anthropic. Uses RFC 3339 reset timestamps on <c>anthropic-ratelimit-*-reset</c> headers.
+    /// </summary>
+    public static IKeyFailurePolicy Anthropic { get; } = new QuotaAwareFailurePolicy(new QuotaPolicyProfile
+    {
+        Name = "anthropic",
+        ResetTimestampHeaders = ["anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-requests-reset"],
+        UnknownCooldown = TimeSpan.FromMinutes(1),
+        DailyCooldown = TimeSpan.FromHours(1),
+    });
+
+    /// <summary>
+    /// Groq. Uses Go-style duration headers and embeds retry hints in error text.
+    /// </summary>
+    public static IKeyFailurePolicy Groq { get; } = new QuotaAwareFailurePolicy(new QuotaPolicyProfile
+    {
+        Name = "groq",
+        ResetDurationHeaders = ["x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"],
+        UnknownCooldown = TimeSpan.FromMinutes(1),
+        DailyCooldown = TimeSpan.FromHours(24),
+    });
+
     /// <summary>Builds a policy from a custom profile.</summary>
     public static IKeyFailurePolicy FromProfile(QuotaPolicyProfile profile) =>
         new QuotaAwareFailurePolicy(profile);

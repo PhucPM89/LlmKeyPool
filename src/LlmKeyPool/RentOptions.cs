@@ -13,6 +13,13 @@ public sealed record RentOptions
     /// <summary>Routing hint for affinity-aware selectors.</summary>
     public string? AffinityKey { get; init; }
 
+    /// <summary>
+    /// Optional quota scope (for example a model name such as <c>gemini-2.5-pro</c> or
+    /// <c>gpt-4o</c>). When set, rate-limit and quota cooldowns apply to this scope on the key
+    /// without blocking requests for other scopes on the same credential.
+    /// </summary>
+    public string? Scope { get; init; }
+
     /// <summary>Key ids to skip — used by <see cref="IKeyPool.ExecuteAsync"/> to avoid retrying a key that just failed.</summary>
     public IReadOnlyCollection<string>? Exclude { get; init; }
 
@@ -26,6 +33,14 @@ public sealed record RentOptions
     /// an otherwise healthy key is separate and always allowed.
     /// </remarks>
     public TimeSpan? MaxWait { get; init; }
+
+    /// <summary>
+    /// Optional upper bound on how long to wait for a concurrency slot (or half-open probe) when
+    /// keys are available but saturated. <see langword="null"/> falls back to
+    /// <see cref="KeyPoolOptions.DefaultMaxSlotWait"/> (unbounded by default). Set to
+    /// <see cref="TimeSpan.Zero"/> to fail fast under saturation.
+    /// </summary>
+    public TimeSpan? MaxSlotWait { get; init; }
 }
 
 /// <summary>

@@ -60,6 +60,17 @@ public class DependencyInjectionTests
         Assert.False(pools.TryGet("groq", out _));
     }
 
+    [Fact]
+    public async Task Disposing_the_service_provider_disposes_created_pools()
+    {
+        var provider = BuildProvider();
+        var pool = provider.GetRequiredService<IKeyPoolProvider>().Get("gemini");
+
+        provider.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await pool.RentAsync());
+    }
+
     private static ServiceProvider BuildProvider()
     {
         var services = new ServiceCollection();

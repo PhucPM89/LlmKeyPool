@@ -11,7 +11,7 @@ namespace LlmKeyPool.Storage;
 /// Writes go to a temporary file and are then moved into place, so a crash mid-write leaves
 /// the previous snapshot intact rather than a truncated one.
 /// </remarks>
-public sealed class FileKeyStateStore : IKeyStateStore
+public sealed class FileKeyStateStore : IKeyStateStore, IDisposable
 {
     private readonly string _path;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
@@ -65,28 +65,47 @@ public sealed class FileKeyStateStore : IKeyStateStore
                 Directory.CreateDirectory(directory);
             }
 
-            var temporary = _path + ".tmp";
+            var temporary = $"{_path}.{Guid.NewGuid():N}.tmp";
 
-            await using (var stream = new FileStream(
-                temporary,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 4096,
-                useAsync: true))
+            try
             {
-                await JsonSerializer
-                    .SerializeAsync(stream, snapshot, KeyPoolJsonContext.Default.KeyPoolSnapshot, cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                await using (var stream = new FileStream(
+                    temporary,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 4096,
+                    useAsync: true))
+                {
+                    await JsonSerializer
+                        .SerializeAsync(stream, snapshot, KeyPoolJsonContext.Default.KeyPoolSnapshot, cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
-            File.Move(temporary, _path, overwrite: true);
+                File.Move(temporary, _path, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    File.Delete(temporary);
+                }
+                catch
+                {
+                    // Best-effort cleanup; let the original failure surface.
+                }
+
+                throw;
+            }
         }
         finally
         {
             _writeGate.Release();
         }
     }
+
+    /// <summary>Releases the internal write synchronization primitive.</summary>
+    public void Dispose() => _writeGate.Dispose();
 }
 
 /// <summary>

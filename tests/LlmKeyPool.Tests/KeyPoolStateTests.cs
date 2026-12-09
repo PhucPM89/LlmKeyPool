@@ -158,6 +158,70 @@ public class KeyPoolStateTests
         Assert.False(pool.Reinstate("not-a-key"));
     }
 
+    [Fact]
+    public async Task AutoSave_coalesces_concurrent_writes_without_overwriting_newer_state()
+    {
+        var store = new GatedStateStore();
+        var (pool, _) = TestPool.Create(keyCount: 1, options => options.PersistTo(store));
+
+        // First outcome starts saving and pauses inside the store.
+        await using (var first = await pool.RentAsync())
+        {
+            first.ReportSuccess(tokensUsed: 10);
+        }
+
+        await store.FirstSaveStarted.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Second outcome cools the key while the first save is still in flight.
+        await using (var second = await pool.RentAsync())
+        {
+            second.ReportVerdict(KeyVerdict.Rotate(TimeSpan.FromHours(5), QuotaClass.RequestsPerDay, "rpd"));
+        }
+
+        store.ReleaseFirstSave();
+
+        await store.SecondSaveCompleted.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.NotNull(store.LastSaved);
+        Assert.Equal(TestPool.Start.AddHours(5).UtcTicks, store.LastSaved!.Keys[0].CooldownUntilTicks);
+    }
+
+    private sealed class GatedStateStore : IKeyStateStore
+    {
+        private readonly TaskCompletionSource _firstStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _releaseFirst = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _secondCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _saves;
+
+        internal Task FirstSaveStarted => _firstStarted.Task;
+
+        internal Task SecondSaveCompleted => _secondCompleted.Task;
+
+        internal KeyPoolSnapshot? LastSaved { get; private set; }
+
+        internal void ReleaseFirstSave() => _releaseFirst.TrySetResult();
+
+        public ValueTask<KeyPoolSnapshot?> LoadAsync(string poolName, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<KeyPoolSnapshot?>(null);
+
+        public async ValueTask SaveAsync(KeyPoolSnapshot snapshot, CancellationToken cancellationToken = default)
+        {
+            var index = Interlocked.Increment(ref _saves);
+            if (index == 1)
+            {
+                _firstStarted.TrySetResult();
+                await _releaseFirst.Task.WaitAsync(cancellationToken);
+            }
+
+            LastSaved = snapshot;
+
+            if (index >= 2)
+            {
+                _secondCompleted.TrySetResult();
+            }
+        }
+    }
+
     private static KeyPool BuildPool(IKeyStateStore store, TimeProvider time)
     {
         var options = new KeyPoolOptions

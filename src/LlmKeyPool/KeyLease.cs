@@ -12,32 +12,51 @@ internal sealed class KeyLease : IKeyLease
 {
     private readonly KeyPool _pool;
     private readonly KeyEntry _entry;
+    private readonly string? _scope;
+    private readonly long _rentedTimestamp;
+    private readonly bool _isProbe;
+    private long _firstTokenTimestamp;
     private int _disposed;
     private KeyVerdict? _verdict;
 
-    internal KeyLease(KeyPool pool, KeyEntry entry, int attempt)
+    internal KeyLease(
+        KeyPool pool,
+        KeyEntry entry,
+        int attempt,
+        string? scope,
+        long rentedTimestamp,
+        bool isProbe)
     {
         _pool = pool;
         _entry = entry;
         Attempt = attempt;
+        _scope = scope;
+        _rentedTimestamp = rentedTimestamp;
+        _isProbe = isProbe;
     }
 
     public ApiKey Key => _entry.Key;
 
     public int Attempt { get; }
 
-    internal KeyVerdict? Verdict => _verdict;
+    internal KeyVerdict? Verdict => Volatile.Read(ref _verdict);
 
-    public void ReportSuccess(long tokensUsed = 0)
+    public void ReportSuccess(long tokensUsed = 0) =>
+        ReportSuccess(tokensUsed, rateLimit: null);
+
+    public void ReportSuccess(long tokensUsed, RateLimitFeedback? rateLimit)
     {
-        if (_verdict is not null)
+        if (Interlocked.CompareExchange(ref _verdict, KeyVerdict.Success, null) is not null)
         {
             return;
         }
 
-        _verdict = KeyVerdict.Success;
-        _pool.ApplySuccess(_entry, tokensUsed);
+        var endTimestamp = Interlocked.Read(ref _firstTokenTimestamp);
+        _pool.ApplySuccess(_entry, tokensUsed, rateLimit, _rentedTimestamp, endTimestamp, _scope);
     }
+
+    public void RecordFirstToken() =>
+        Interlocked.CompareExchange(ref _firstTokenTimestamp, _pool.TimeProvider.GetTimestamp(), 0);
 
     public KeyVerdict ReportFailure(Exception exception)
     {
@@ -65,8 +84,8 @@ internal sealed class KeyLease : IKeyLease
             return ValueTask.CompletedTask;
         }
 
-        _entry.OnReleased();
-        _entry.Gate.Release();
+        _entry.ReleaseSlot(_isProbe);
+        _pool.NotifySlotAvailable();
         return ValueTask.CompletedTask;
     }
 
@@ -75,21 +94,27 @@ internal sealed class KeyLease : IKeyLease
 
     private KeyVerdict Apply(Func<KeyVerdict> classify)
     {
-        if (_verdict is not null)
+        var existing = Volatile.Read(ref _verdict);
+        if (existing is not null)
         {
-            return _verdict;
+            return existing;
         }
 
         var verdict = classify();
-        _verdict = verdict;
+        var previous = Interlocked.CompareExchange(ref _verdict, verdict, null);
+        if (previous is not null)
+        {
+            return previous;
+        }
 
         if (verdict.Outcome == KeyOutcome.Success)
         {
-            _pool.ApplySuccess(_entry, tokensUsed: 0);
+            var endTimestamp = Interlocked.Read(ref _firstTokenTimestamp);
+            _pool.ApplySuccess(_entry, tokensUsed: 0, rateLimit: null, _rentedTimestamp, endTimestamp, _scope);
         }
         else
         {
-            _pool.ApplyFailure(_entry, verdict);
+            _pool.ApplyFailure(_entry, verdict, _scope);
         }
 
         return verdict;

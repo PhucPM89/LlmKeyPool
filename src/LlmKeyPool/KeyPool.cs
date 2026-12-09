@@ -1,3 +1,4 @@
+using LlmKeyPool.Coordination;
 using LlmKeyPool.Diagnostics;
 using LlmKeyPool.Selection;
 using LlmKeyPool.Storage;
@@ -15,14 +16,19 @@ public sealed class KeyPool : IKeyPool, IDisposable
     private static readonly TimeSpan CooldownOvershoot = TimeSpan.FromMilliseconds(250);
 
     private readonly KeyPoolOptions _options;
-    private readonly KeyEntry[] _entries;
-    private readonly Dictionary<string, KeyEntry> _byId;
     private readonly ILogger _logger;
     private readonly KeyPoolDiagnostics _diagnostics;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
+    private readonly object _updateLock = new();
+    private readonly string _nodeId = Guid.NewGuid().ToString("N");
+    private readonly IDisposable? _coordinatorSubscription;
 
+    private EntrySet _entrySet;
+    private TaskCompletionSource _slotSignal = CreateSlotSignal();
     private long _cursor;
     private bool _stateLoaded;
+    private int _autoSaveState;
+    private int _disposed;
 
     /// <summary>Creates a pool.</summary>
     /// <param name="name">Pool name, used in diagnostics and as the persistence key.</param>
@@ -41,17 +47,15 @@ public sealed class KeyPool : IKeyPool, IDisposable
         Name = name;
         _options = options;
         _logger = logger ?? NullLogger<KeyPool>.Instance;
-
-        _entries = options.Keys
-            .Select(key => new KeyEntry(key, key.MaxConcurrency ?? options.MaxConcurrencyPerKey))
-            .ToArray();
-
-        _byId = _entries.ToDictionary(entry => entry.Key.Id, StringComparer.Ordinal);
+        _entrySet = BuildEntrySet(options.Keys, existing: null, options.MaxConcurrencyPerKey, now: null, out _);
         _diagnostics = new KeyPoolDiagnostics(name, this, Inspect);
+        _coordinatorSubscription = options.Coordinator?.Subscribe(name, ApplyRemoteMutation);
     }
 
     /// <inheritdoc />
     public string Name { get; }
+
+    internal TimeProvider TimeProvider => _options.TimeProvider;
 
     /// <inheritdoc />
     public DateTimeOffset? EarliestAvailableAt
@@ -59,15 +63,51 @@ public sealed class KeyPool : IKeyPool, IDisposable
         get
         {
             var now = _options.TimeProvider.GetUtcNow();
-            return _entries.Any(entry => entry.IsAvailable(now)) ? null : EarliestCooldown(_entries);
+            var entries = Volatile.Read(ref _entrySet).Entries;
+            return entries.Any(entry => entry.IsAvailable(now, scope: null, _options.DefaultKeyBudget))
+                ? null
+                : EarliestCooldown(entries, scope: null, now, _options.DefaultKeyBudget);
         }
     }
 
     /// <inheritdoc />
-    public async ValueTask<IKeyLease> RentAsync(
+    public ValueTask<IKeyLease> RentAsync(
         RentOptions? options = null,
         CancellationToken cancellationToken = default)
-        => await RentCoreAsync(options, attempt: 1, cancellationToken).ConfigureAwait(false);
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Zero-allocation synchronous fast path when state is loaded, no filters are active,
+        // all keys share one priority tier, and every key is immediately available.
+        if (Volatile.Read(ref _stateLoaded) &&
+            options?.Exclude is not { Count: > 0 } &&
+            options?.RequireTag is not { Length: > 0 })
+        {
+            var entrySet = Volatile.Read(ref _entrySet);
+            if (entrySet.HasUniformPriority)
+            {
+                var now = _options.TimeProvider.GetUtcNow();
+                var scope = options?.Scope;
+                if (AllAvailable(entrySet.Entries, now, scope, _options.DefaultKeyBudget))
+                {
+                    var startedAt = _options.TimeProvider.GetTimestamp();
+                    var fast = TryAcquireFromTier(entrySet.Entries, options, attempt: 1, now, startedAt, scope);
+                    if (fast is not null)
+                    {
+                        using var activity = _diagnostics.StartRent(attempt: 1);
+                        activity?.SetTag("llmkeypool.key.id", fast.Key.Id);
+                        return ValueTask.FromResult<IKeyLease>(fast);
+                    }
+                }
+            }
+        }
+
+        return RentSlowAsync(options, cancellationToken);
+    }
+
+    private async ValueTask<IKeyLease> RentSlowAsync(RentOptions? options, CancellationToken cancellationToken) =>
+        await RentCoreAsync(options, attempt: 1, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc />
     /// <remarks>
@@ -147,18 +187,24 @@ public sealed class KeyPool : IKeyPool, IDisposable
     public IReadOnlyList<KeyState> Inspect()
     {
         var now = _options.TimeProvider.GetUtcNow();
-        return Array.ConvertAll(_entries, entry => entry.ToState(now));
+        var entries = Volatile.Read(ref _entrySet).Entries;
+        return Array.ConvertAll(entries, entry => entry.ToState(now));
     }
 
     /// <inheritdoc />
-    public KeyPoolSnapshot ExportState() => new()
+    public KeyPoolSnapshot ExportState()
     {
-        SchemaVersion = KeyPoolSnapshot.CurrentSchemaVersion,
-        PoolName = Name,
-        UpdatedAt = _options.TimeProvider.GetUtcNow(),
-        Cursor = Interlocked.Read(ref _cursor),
-        Keys = Array.ConvertAll(_entries, entry => entry.Export()),
-    };
+        var now = _options.TimeProvider.GetUtcNow();
+        var entries = Volatile.Read(ref _entrySet).Entries;
+        return new KeyPoolSnapshot
+        {
+            SchemaVersion = KeyPoolSnapshot.CurrentSchemaVersion,
+            PoolName = Name,
+            UpdatedAt = now,
+            Cursor = Interlocked.Read(ref _cursor),
+            Keys = Array.ConvertAll(entries, entry => entry.Export(now)),
+        };
+    }
 
     /// <inheritdoc />
     public void ImportState(KeyPoolSnapshot snapshot)
@@ -175,12 +221,13 @@ public sealed class KeyPool : IKeyPool, IDisposable
         }
 
         Interlocked.Exchange(ref _cursor, Math.Max(0, snapshot.Cursor));
+        var byId = Volatile.Read(ref _entrySet).ById;
 
         foreach (var saved in snapshot.Keys)
         {
             // Keys are matched by fingerprint, so rotating an unrelated key out of configuration
             // never resurrects its cooldown onto a different credential.
-            if (_byId.TryGetValue(saved.KeyId, out var entry))
+            if (byId.TryGetValue(saved.KeyId, out var entry))
             {
                 entry.Import(saved);
             }
@@ -196,13 +243,85 @@ public sealed class KeyPool : IKeyPool, IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
 
-        if (!_byId.TryGetValue(keyId, out var entry))
+        if (!Volatile.Read(ref _entrySet).ById.TryGetValue(keyId, out var entry))
         {
             return false;
         }
 
-        entry.Enable();
+        var now = _options.TimeProvider.GetUtcNow();
+        entry.Enable(now.UtcTicks);
+        NotifySlotAvailable();
+        PublishMutation(new KeyPoolMutation
+        {
+            PoolName = Name,
+            KeyId = keyId,
+            Kind = KeyMutationKind.Reinstate,
+            TimestampTicks = now.UtcTicks,
+            OriginNodeId = _nodeId,
+        });
+        ScheduleAutoSave();
         return true;
+    }
+
+    /// <summary>Withdraws a key from service until explicitly reinstated.</summary>
+    public bool Disable(string keyId, string? reason = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
+
+        if (!Volatile.Read(ref _entrySet).ById.TryGetValue(keyId, out var entry))
+        {
+            return false;
+        }
+
+        var now = _options.TimeProvider.GetUtcNow();
+        var detail = reason ?? "manually disabled";
+        entry.Disable(detail, now.UtcTicks);
+        NotifySlotAvailable();
+        PublishMutation(new KeyPoolMutation
+        {
+            PoolName = Name,
+            KeyId = keyId,
+            Kind = KeyMutationKind.Disable,
+            TimestampTicks = now.UtcTicks,
+            QuotaClass = QuotaClass.Auth,
+            Reason = detail,
+            OriginNodeId = _nodeId,
+        });
+        ScheduleAutoSave();
+        return true;
+    }
+
+    /// <summary>
+    /// Atomically replaces the pool's active key set without restarting. Keys whose
+    /// <see cref="ApiKey.Id"/> remains unchanged preserve their live health, cooldowns and in-flight
+    /// counters.
+    /// </summary>
+    public void UpdateKeys(IEnumerable<ApiKey> keys)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        var materialized = keys.ToList();
+        if (materialized.Count == 0)
+        {
+            throw new ArgumentException($"Key pool '{Name}' must contain at least one key.", nameof(keys));
+        }
+
+        lock (_updateLock)
+        {
+            var now = _options.TimeProvider.GetUtcNow();
+            var previous = _entrySet;
+            var next = BuildEntrySet(materialized, previous.ById, _options.MaxConcurrencyPerKey, now, out var retired);
+            Volatile.Write(ref _entrySet, next);
+
+            foreach (var oldEntry in retired)
+            {
+                oldEntry.Retire();
+            }
+        }
+
+        NotifySlotAvailable();
+        ScheduleAutoSave();
     }
 
     internal KeyVerdict Classify(
@@ -224,16 +343,58 @@ public sealed class KeyPool : IKeyPool, IDisposable
         return _options.FailurePolicy.Classify(in context);
     }
 
-    internal void ApplySuccess(KeyEntry entry, long tokensUsed)
+    internal void ApplySuccess(
+        KeyEntry entry,
+        long tokensUsed,
+        RateLimitFeedback? rateLimit,
+        long rentedTimestamp,
+        long firstTokenTimestamp,
+        string? scope)
     {
-        entry.RecordSuccess(tokensUsed);
+        var now = _options.TimeProvider.GetUtcNow();
+        var latencyMs = firstTokenTimestamp != 0
+            ? _options.TimeProvider.GetElapsedTime(rentedTimestamp, firstTokenTimestamp).TotalMilliseconds
+            : _options.TimeProvider.GetElapsedTime(rentedTimestamp).TotalMilliseconds;
+
+        entry.RecordSuccess(tokensUsed, rateLimit, now, latencyMs, scope);
+
+        if (rateLimit?.ExhaustedUntil(now) is { } exhaustedUntil)
+        {
+            PublishMutation(new KeyPoolMutation
+            {
+                PoolName = Name,
+                KeyId = entry.Key.Id,
+                Kind = KeyMutationKind.Cooldown,
+                TimestampTicks = now.UtcTicks,
+                CooldownUntilTicks = exhaustedUntil.UtcTicks,
+                Scope = scope,
+                QuotaClass = QuotaClass.RequestsPerMinute,
+                Reason = "proactive rate-limit exhaustion",
+                OriginNodeId = _nodeId,
+            });
+
+            if (entry.Key.QuotaGroup is { Length: > 0 } group)
+            {
+                PropagateGroupCooldown(
+                    entry,
+                    group,
+                    exhaustedUntil - now,
+                    QuotaClass.RequestsPerMinute,
+                    "proactive rate-limit exhaustion",
+                    now,
+                    scope);
+            }
+        }
+
+        // A succeeding probe unlocks full concurrency for waiting callers.
+        NotifySlotAvailable();
         ScheduleAutoSave();
     }
 
-    internal void ApplyFailure(KeyEntry entry, KeyVerdict verdict)
+    internal void ApplyFailure(KeyEntry entry, KeyVerdict verdict, string? scope)
     {
         var now = _options.TimeProvider.GetUtcNow();
-        entry.RecordFailure(verdict, now);
+        entry.RecordFailure(verdict, now, scope, _options.ProbeCooldownThreshold);
         _diagnostics.RecordVerdict(verdict);
 
         if (verdict.Outcome == KeyOutcome.Unauthorized)
@@ -243,6 +404,17 @@ public sealed class KeyPool : IKeyPool, IDisposable
                 Name,
                 entry.Key.Id,
                 verdict.Reason);
+            PublishMutation(new KeyPoolMutation
+            {
+                PoolName = Name,
+                KeyId = entry.Key.Id,
+                Kind = KeyMutationKind.Disable,
+                TimestampTicks = now.UtcTicks,
+                QuotaClass = verdict.QuotaClass,
+                Reason = verdict.Reason,
+                OriginNodeId = _nodeId,
+            });
+            NotifySlotAvailable();
         }
         else if (verdict.Cooldown > TimeSpan.Zero)
         {
@@ -253,9 +425,63 @@ public sealed class KeyPool : IKeyPool, IDisposable
                 verdict.Cooldown,
                 verdict.QuotaClass,
                 verdict.Reason);
+
+            PublishMutation(new KeyPoolMutation
+            {
+                PoolName = Name,
+                KeyId = entry.Key.Id,
+                Kind = KeyMutationKind.Cooldown,
+                TimestampTicks = now.UtcTicks,
+                CooldownUntilTicks = (now + verdict.Cooldown).UtcTicks,
+                Scope = scope,
+                QuotaClass = verdict.QuotaClass,
+                Reason = verdict.Reason,
+                OriginNodeId = _nodeId,
+            });
+
+            if (entry.Key.QuotaGroup is { Length: > 0 } group)
+            {
+                PropagateGroupCooldown(
+                    entry,
+                    group,
+                    verdict.Cooldown,
+                    verdict.QuotaClass,
+                    verdict.Reason,
+                    now,
+                    scope);
+            }
+
+            NotifySlotAvailable();
         }
 
         ScheduleAutoSave();
+    }
+
+    internal void NotifySlotAvailable() =>
+        Interlocked.Exchange(ref _slotSignal, CreateSlotSignal()).TrySetResult();
+
+    private void PropagateGroupCooldown(
+        KeyEntry source,
+        string quotaGroup,
+        TimeSpan cooldown,
+        QuotaClass quotaClass,
+        string? reason,
+        DateTimeOffset now,
+        string? scope)
+    {
+        var entries = Volatile.Read(ref _entrySet).Entries;
+        foreach (var sibling in entries)
+        {
+            if (ReferenceEquals(sibling, source))
+            {
+                continue;
+            }
+
+            if (string.Equals(sibling.Key.QuotaGroup, quotaGroup, StringComparison.OrdinalIgnoreCase))
+            {
+                sibling.ApplyGroupCooldown(cooldown, quotaClass, reason, now, scope, _options.ProbeCooldownThreshold);
+            }
+        }
     }
 
     private async ValueTask<KeyLease> RentCoreAsync(
@@ -263,96 +489,224 @@ public sealed class KeyPool : IKeyPool, IDisposable
         int attempt,
         CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
         await EnsureStateLoadedAsync(cancellationToken).ConfigureAwait(false);
 
         var maxWait = options?.MaxWait ?? _options.DefaultMaxWait;
-        var deadline = _options.TimeProvider.GetUtcNow() + maxWait;
+        var maxSlotWait = options?.MaxSlotWait ?? _options.DefaultMaxSlotWait;
+        var scope = options?.Scope;
+        var initialNow = _options.TimeProvider.GetUtcNow();
+        var deadline = initialNow + maxWait;
+        DateTimeOffset? slotDeadline = maxSlotWait is { } sw ? initialNow + sw : null;
         var startedAt = _options.TimeProvider.GetTimestamp();
         using var activity = _diagnostics.StartRent(attempt);
 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
             var now = _options.TimeProvider.GetUtcNow();
-            var candidates = Filter(options, now);
+            var entries = Volatile.Read(ref _entrySet).Entries;
+            var candidates = Filter(entries, options);
 
             if (candidates.Count == 0)
             {
-                throw NoKeyAvailable(now, "no key matches the requested filters");
+                throw NoKeyAvailable(now, candidates, scope, "no_matching_keys", "no key matches the requested filters");
             }
 
-            var available = candidates.Where(entry => entry.IsAvailable(now)).ToArray();
+            var available = new List<KeyEntry>(candidates.Count);
+            var hasMultiplePriorities = false;
+            var firstPriority = 0;
 
-            if (available.Length > 0)
+            for (var i = 0; i < candidates.Count; i++)
             {
-                // Increment returns the post-increment value, so the first rent of a fresh pool
-                // would otherwise start at the second key rather than the first.
-                var context = new RentContext(
-                    Interlocked.Increment(ref _cursor) - 1,
-                    now,
-                    options?.AffinityKey);
-
-                var ordered = _options.Selector.Order(available, in context);
-
-                foreach (var entry in ordered)
+                var entry = candidates[i];
+                if (!entry.IsAvailable(now, scope, _options.DefaultKeyBudget))
                 {
-                    if (entry.Gate.Wait(0, CancellationToken.None))
+                    continue;
+                }
+
+                if (available.Count == 0)
+                {
+                    firstPriority = entry.Key.Priority;
+                }
+                else if (entry.Key.Priority != firstPriority)
+                {
+                    hasMultiplePriorities = true;
+                }
+
+                available.Add(entry);
+            }
+
+            if (available.Count > 0)
+            {
+                // Capture the signal before scanning gates so a release racing with the scan
+                // cannot be missed.
+                var waitTask = Volatile.Read(ref _slotSignal).Task;
+
+                var lease = hasMultiplePriorities
+                    ? TryAcquireAcrossTiers(available, options, attempt, now, startedAt, scope)
+                    : TryAcquireFromTier(available, options, attempt, now, startedAt, scope);
+
+                if (lease is not null)
+                {
+                    return lease;
+                }
+
+                // Every usable key is at its concurrency limit (or already running a half-open
+                // probe). Wait for any key to release a slot or change state, bounded by
+                // MaxSlotWait when configured.
+                if (slotDeadline is { } sd)
+                {
+                    var remaining = sd - _options.TimeProvider.GetUtcNow();
+                    if (remaining <= TimeSpan.Zero)
                     {
-                        return Lease(entry, attempt, now, startedAt);
+                        throw NoKeyAvailable(
+                            now,
+                            candidates,
+                            scope,
+                            "all_saturated",
+                            "every available key is at its concurrency limit");
+                    }
+
+                    using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    var delayTask = Task.Delay(remaining, _options.TimeProvider, delayCts.Token);
+                    var completed = await Task.WhenAny(waitTask, delayTask).ConfigureAwait(false);
+                    if (ReferenceEquals(completed, waitTask))
+                    {
+                        delayCts.Cancel();
+                        await waitTask.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await delayTask.ConfigureAwait(false);
                     }
                 }
-
-                // Every usable key is at its concurrency limit. Waiting for a slot is bounded by
-                // in-flight requests rather than by a provider's clock, so it is always allowed.
-                var preferred = ordered[0];
-                await preferred.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-
-                var afterWait = _options.TimeProvider.GetUtcNow();
-                if (preferred.IsAvailable(afterWait))
+                else
                 {
-                    return Lease(preferred, attempt, afterWait, startedAt);
+                    await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
                 }
 
-                // It went into cooldown while we queued; hand the slot back and re-select.
-                preferred.Gate.Release();
                 continue;
             }
 
-            var earliest = EarliestCooldown(candidates);
+            var earliest = EarliestCooldown(candidates, scope, now, _options.DefaultKeyBudget);
             if (earliest is null)
             {
-                throw NoKeyAvailable(now, "every key is disabled");
+                throw NoKeyAvailable(now, candidates, scope, "all_disabled", "every key is disabled");
             }
 
             if (earliest.Value > deadline)
             {
                 throw NoKeyAvailable(
                     now,
+                    candidates,
+                    scope,
+                    "all_cooling",
                     $"every key is cooling; the soonest is available at {earliest.Value:O}");
             }
 
-            var delay = earliest.Value - now + CooldownOvershoot;
-            await Task.Delay(delay, _options.TimeProvider, cancellationToken).ConfigureAwait(false);
+            var jitter = _options.CooldownJitter > TimeSpan.Zero
+                ? TimeSpan.FromMilliseconds(Random.Shared.NextDouble() * _options.CooldownJitter.TotalMilliseconds)
+                : TimeSpan.Zero;
+
+            var delay = earliest.Value - now + CooldownOvershoot + jitter;
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, _options.TimeProvider, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
-    private KeyLease Lease(KeyEntry entry, int attempt, DateTimeOffset now, long startedAt)
+    private KeyLease? TryAcquireAcrossTiers(
+        List<KeyEntry> available,
+        RentOptions? options,
+        int attempt,
+        DateTimeOffset now,
+        long startedAt,
+        string? scope)
     {
-        entry.OnRented(now);
-        _diagnostics.RecordRent(entry.Key.Id, _options.TimeProvider.GetElapsedTime(startedAt).TotalMilliseconds);
-        return new KeyLease(this, entry, attempt);
+        var tiers = available
+            .Select(entry => entry.Key.Priority)
+            .Distinct()
+            .OrderBy(priority => priority);
+
+        foreach (var tier in tiers)
+        {
+            var tierEntries = new List<KeyEntry>(available.Count);
+            for (var i = 0; i < available.Count; i++)
+            {
+                if (available[i].Key.Priority == tier)
+                {
+                    tierEntries.Add(available[i]);
+                }
+            }
+
+            var lease = TryAcquireFromTier(tierEntries, options, attempt, now, startedAt, scope);
+            if (lease is not null)
+            {
+                return lease;
+            }
+        }
+
+        return null;
     }
 
-    private List<KeyEntry> Filter(RentOptions? options, DateTimeOffset now)
+    private KeyLease? TryAcquireFromTier(
+        IReadOnlyList<KeyEntry> available,
+        RentOptions? options,
+        int attempt,
+        DateTimeOffset now,
+        long startedAt,
+        string? scope)
+    {
+        // Increment returns the post-increment value, so the first rent of a fresh pool
+        // would otherwise start at the second key rather than the first.
+        var context = new RentContext(
+            Interlocked.Increment(ref _cursor) - 1,
+            now,
+            options?.AffinityKey);
+
+        var ordered = _options.Selector.Order(available, in context);
+
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var entry = ordered[i];
+            if (entry.TryAcquireSlot(now, scope, _options.DefaultKeyBudget, out var isProbe))
+            {
+                return Lease(entry, attempt, now, startedAt, scope, isProbe);
+            }
+        }
+
+        return null;
+    }
+
+    private KeyLease Lease(
+        KeyEntry entry,
+        int attempt,
+        DateTimeOffset now,
+        long startedAt,
+        string? scope,
+        bool isProbe)
+    {
+        entry.OnRented(now);
+        var rentedTimestamp = _options.TimeProvider.GetTimestamp();
+        _diagnostics.RecordRent(entry.Key.Id, _options.TimeProvider.GetElapsedTime(startedAt).TotalMilliseconds);
+        return new KeyLease(this, entry, attempt, scope, rentedTimestamp, isProbe);
+    }
+
+    private static List<KeyEntry> Filter(KeyEntry[] entries, RentOptions? options)
     {
         var excluded = options?.Exclude;
         var requiredTag = options?.RequireTag;
 
-        var result = new List<KeyEntry>(_entries.Length);
+        var result = new List<KeyEntry>(entries.Length);
 
-        foreach (var entry in _entries)
+        for (var i = 0; i < entries.Length; i++)
         {
+            var entry = entries[i];
             if (entry.IsDisabled)
             {
                 continue;
@@ -389,13 +743,18 @@ public sealed class KeyPool : IKeyPool, IDisposable
                string.Equals(actual, value, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static DateTimeOffset? EarliestCooldown(IReadOnlyList<KeyEntry> entries)
+    private static DateTimeOffset? EarliestCooldown(
+        IReadOnlyList<KeyEntry> entries,
+        string? scope,
+        DateTimeOffset now,
+        KeyBudget? defaultBudget)
     {
         DateTimeOffset? earliest = null;
 
-        foreach (var entry in entries)
+        for (var i = 0; i < entries.Count; i++)
         {
-            if (entry.IsDisabled || entry.CooldownUntil is not { } until)
+            var entry = entries[i];
+            if (entry.IsDisabled || entry.GetCooldownUntil(scope, now, defaultBudget) is not { } until)
             {
                 continue;
             }
@@ -424,11 +783,16 @@ public sealed class KeyPool : IKeyPool, IDisposable
         return [.. configured, .. tried];
     }
 
-    private NoKeyAvailableException NoKeyAvailable(DateTimeOffset now, string detail)
+    private NoKeyAvailableException NoKeyAvailable(
+        DateTimeOffset now,
+        IReadOnlyList<KeyEntry> candidates,
+        string? scope,
+        string metricReason,
+        string detail)
     {
         var states = Inspect();
-        var earliest = EarliestCooldown(_entries);
-        _diagnostics.RecordRentFailure(detail);
+        var earliest = EarliestCooldown(candidates, scope, now, _options.DefaultKeyBudget);
+        _diagnostics.RecordRentFailure(metricReason);
 
         return new NoKeyAvailableException(
             Name,
@@ -461,6 +825,28 @@ public sealed class KeyPool : IKeyPool, IDisposable
                 ImportState(snapshot);
             }
 
+            if (_options.Coordinator is { } coordinator)
+            {
+                try
+                {
+                    var clusterMutations = await coordinator
+                        .FetchAllAsync(Name, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    foreach (var mutation in clusterMutations)
+                    {
+                        ApplyRemoteMutation(mutation);
+                    }
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    _logger.LogWarning(
+                        exception,
+                        "Key pool '{Pool}' could not reconcile initial cluster state; continuing locally.",
+                        Name);
+                }
+            }
+
             Volatile.Write(ref _stateLoaded, true);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
@@ -481,30 +867,226 @@ public sealed class KeyPool : IKeyPool, IDisposable
 
     private void ScheduleAutoSave()
     {
-        if (!_options.AutoSaveState)
+        if (!_options.AutoSaveState || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        _ = SaveQuietlyAsync();
+        // Coalesce concurrent outcomes into a single serialized drain so newer snapshots are never
+        // overwritten by an older export racing into the state store.
+        while (true)
+        {
+            var current = Volatile.Read(ref _autoSaveState);
+            if (current == 0)
+            {
+                if (Interlocked.CompareExchange(ref _autoSaveState, 1, 0) == 0)
+                {
+                    _ = DrainAutoSaveAsync();
+                    return;
+                }
+            }
+            else if (current == 1)
+            {
+                if (Interlocked.CompareExchange(ref _autoSaveState, 2, 1) == 1)
+                {
+                    return;
+                }
+            }
+            else
+            {
+                return;
+            }
+        }
     }
 
-    /// <summary>Releases the pool's metric instruments.</summary>
+    /// <summary>Releases the pool's metric instruments and synchronization primitives.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _coordinatorSubscription?.Dispose();
         _diagnostics.Dispose();
         _loadGate.Dispose();
+        foreach (var entry in Volatile.Read(ref _entrySet).Entries)
+        {
+            entry.Retire();
+        }
     }
 
-    private async Task SaveQuietlyAsync()
+    private void ApplyRemoteMutation(KeyPoolMutation mutation)
+    {
+        if (mutation is null ||
+            Volatile.Read(ref _disposed) != 0 ||
+            !string.Equals(mutation.PoolName, Name, StringComparison.Ordinal) ||
+            string.Equals(mutation.OriginNodeId, _nodeId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var now = _options.TimeProvider.GetUtcNow();
+        if (Volatile.Read(ref _entrySet).ById.TryGetValue(mutation.KeyId, out var entry) &&
+            entry.ApplyRemoteMutation(mutation, now, _options.ProbeCooldownThreshold))
+        {
+            if (mutation.Kind == KeyMutationKind.Cooldown &&
+                entry.Key.QuotaGroup is { Length: > 0 } group)
+            {
+                var remaining = TimeSpan.FromTicks(mutation.CooldownUntilTicks - now.UtcTicks);
+                if (remaining > TimeSpan.Zero)
+                {
+                    PropagateGroupCooldown(
+                        entry,
+                        group,
+                        remaining,
+                        mutation.QuotaClass,
+                        mutation.Reason,
+                        now,
+                        mutation.Scope);
+                }
+            }
+
+            NotifySlotAvailable();
+        }
+    }
+
+    private void PublishMutation(KeyPoolMutation mutation)
+    {
+        var coordinator = _options.Coordinator;
+        if (coordinator is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        _ = PublishMutationQuietlyAsync(coordinator, mutation);
+    }
+
+    private async Task PublishMutationQuietlyAsync(IKeyPoolCoordinator coordinator, KeyPoolMutation mutation)
     {
         try
         {
-            await SaveStateAsync(CancellationToken.None).ConfigureAwait(false);
+            await coordinator.PublishAsync(mutation, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
-            _logger.LogWarning(exception, "Key pool '{Pool}' could not persist state.", Name);
+            _logger.LogWarning(
+                exception,
+                "Key pool '{Pool}' could not publish cluster mutation for {KeyId}; continuing locally.",
+                Name,
+                mutation.KeyId);
         }
     }
+
+    private async Task DrainAutoSaveAsync()
+    {
+        while (true)
+        {
+            try
+            {
+                await SaveStateAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                _logger.LogWarning(exception, "Key pool '{Pool}' could not persist state.", Name);
+            }
+
+            if (Interlocked.CompareExchange(ref _autoSaveState, 0, 1) == 1)
+            {
+                return;
+            }
+
+            Interlocked.Exchange(ref _autoSaveState, 1);
+        }
+    }
+
+    private static EntrySet BuildEntrySet(
+        IEnumerable<ApiKey> keys,
+        Dictionary<string, KeyEntry>? existing,
+        int defaultMaxConcurrency,
+        DateTimeOffset? now,
+        out List<KeyEntry> retired)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var entries = new List<KeyEntry>();
+        retired = [];
+
+        foreach (var key in keys)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+            if (!seen.Add(key.Id))
+            {
+                continue;
+            }
+
+            var effectiveMaxConcurrency = key.MaxConcurrency ?? defaultMaxConcurrency;
+
+            if (existing is not null && existing.TryGetValue(key.Id, out var reused))
+            {
+                if (reused.MaxConcurrency == effectiveMaxConcurrency)
+                {
+                    reused.UpdateKeyMetadata(key);
+                    entries.Add(reused);
+                }
+                else
+                {
+                    var replacement = new KeyEntry(key, effectiveMaxConcurrency);
+                    replacement.Import(reused.Export(now ?? DateTimeOffset.UtcNow));
+                    entries.Add(replacement);
+                    retired.Add(reused);
+                }
+            }
+            else
+            {
+                entries.Add(new KeyEntry(key, effectiveMaxConcurrency));
+            }
+        }
+
+        if (existing is not null)
+        {
+            foreach (var (id, oldEntry) in existing)
+            {
+                if (!seen.Contains(id))
+                {
+                    retired.Add(oldEntry);
+                }
+            }
+        }
+
+        var array = entries.ToArray();
+        var byId = array.ToDictionary(entry => entry.Key.Id, StringComparer.Ordinal);
+        var hasUniformPriority = true;
+        if (array.Length > 1)
+        {
+            var firstPriority = array[0].Key.Priority;
+            for (var i = 1; i < array.Length; i++)
+            {
+                if (array[i].Key.Priority != firstPriority)
+                {
+                    hasUniformPriority = false;
+                    break;
+                }
+            }
+        }
+
+        return new EntrySet(array, byId, hasUniformPriority);
+    }
+
+    private static bool AllAvailable(KeyEntry[] entries, DateTimeOffset now, string? scope, KeyBudget? defaultBudget)
+    {
+        for (var i = 0; i < entries.Length; i++)
+        {
+            if (!entries[i].IsAvailable(now, scope, defaultBudget))
+            {
+                return false;
+            }
+        }
+
+        return entries.Length > 0;
+    }
+
+    private static TaskCompletionSource CreateSlotSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private sealed record EntrySet(KeyEntry[] Entries, Dictionary<string, KeyEntry> ById, bool HasUniformPriority);
 }

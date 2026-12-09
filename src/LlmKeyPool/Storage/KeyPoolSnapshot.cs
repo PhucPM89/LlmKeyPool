@@ -30,7 +30,7 @@ public sealed class PersistedKeyState
     /// <summary>Failed attempts.</summary>
     public long FailureCount { get; init; }
 
-    /// <summary>Tokens reported through <see cref="IKeyLease.ReportSuccess"/>.</summary>
+    /// <summary>Tokens reported through <see cref="IKeyLease.ReportSuccess(long)"/>.</summary>
     public long TokensUsed { get; init; }
 
     /// <summary>Budget reported as exhausted by the most recent failure.</summary>
@@ -38,6 +38,9 @@ public sealed class PersistedKeyState
 
     /// <summary>Truncated text of the most recent failure.</summary>
     public string? LastErrorSummary { get; init; }
+
+    /// <summary>Per-scope (e.g. per-model) cooldown expiry timestamps as UTC ticks.</summary>
+    public IReadOnlyDictionary<string, long>? ScopedCooldownUntilTicks { get; init; }
 }
 
 /// <summary>

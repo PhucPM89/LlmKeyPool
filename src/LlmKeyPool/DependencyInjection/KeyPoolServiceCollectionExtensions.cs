@@ -53,7 +53,7 @@ public static class KeyPoolServiceCollectionExtensions
     /// <summary>Marker recording that a pool name was registered.</summary>
     internal sealed record KeyPoolRegistration(string Name);
 
-    private sealed class KeyPoolProvider : IKeyPoolProvider
+    private sealed class KeyPoolProvider : IKeyPoolProvider, IDisposable
     {
         private readonly Dictionary<string, Lazy<IKeyPool>> _pools;
 
@@ -91,6 +91,17 @@ public static class KeyPoolServiceCollectionExtensions
 
             pool = null!;
             return false;
+        }
+
+        public void Dispose()
+        {
+            foreach (var lazy in _pools.Values)
+            {
+                if (lazy.IsValueCreated && lazy.Value is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+            }
         }
     }
 }

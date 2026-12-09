@@ -168,6 +168,57 @@ public class QuotaAwareFailurePolicyTests
         Assert.Equal(TimeSpan.FromMinutes(10), verdict.Cooldown);
     }
 
+    [Fact]
+    public void A_rate_limit_or_auth_error_is_not_misclassified_as_a_content_refusal()
+    {
+        var rateLimited = Classify(
+            KeyFailurePolicies.Generic,
+            429,
+            message: "Blocked by safety quota enforcement: requests per minute");
+
+        Assert.Equal(KeyOutcome.RateLimited, rateLimited.Outcome);
+        Assert.Equal(QuotaClass.RequestsPerMinute, rateLimited.QuotaClass);
+
+        var unauthorized = Classify(
+            KeyFailurePolicies.Generic,
+            401,
+            message: "Key blocked by security policy");
+
+        Assert.Equal(KeyOutcome.Unauthorized, unauthorized.Outcome);
+    }
+
+    [Fact]
+    public void Anthropic_reset_headers_are_read_as_rfc3339_timestamps()
+    {
+        var verdict = Classify(
+            KeyFailurePolicies.Anthropic,
+            429,
+            headers: new Dictionary<string, string>
+            {
+                ["anthropic-ratelimit-tokens-reset"] = "2026-06-15T05:02:30Z",
+            },
+            message: "Rate limit reached: tokens per minute");
+
+        Assert.Equal(QuotaClass.TokensPerMinute, verdict.QuotaClass);
+        Assert.Equal(TimeSpan.FromSeconds(155), verdict.Cooldown); // 150s + 5s safety
+    }
+
+    [Fact]
+    public void Groq_reset_headers_without_seconds_are_parsed()
+    {
+        var verdict = Classify(
+            KeyFailurePolicies.Groq,
+            429,
+            headers: new Dictionary<string, string>
+            {
+                ["x-ratelimit-reset-requests"] = "2m",
+            },
+            message: "Rate limit reached: requests per minute");
+
+        Assert.Equal(QuotaClass.RequestsPerMinute, verdict.QuotaClass);
+        Assert.Equal(TimeSpan.FromSeconds(125), verdict.Cooldown); // 120s + 5s safety
+    }
+
     private static KeyVerdict Classify(
         IKeyFailurePolicy policy,
         int status,

@@ -208,4 +208,104 @@ public class KeyPoolRentTests
         var error = Assert.Throws<ArgumentException>(() => new KeyPool("empty", options));
         Assert.Contains("no keys", error.Message, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void Duplicate_keys_added_individually_are_deduplicated()
+    {
+        var (pool, _) = TestPool.Create(keyCount: 0, options =>
+        {
+            options.AddKey("duplicate-key-value-000000000000");
+            options.AddKey("duplicate-key-value-000000000000");
+            options.AddKey("distinct-key-value-0000000000000");
+        });
+
+        Assert.Equal(2, pool.Inspect().Count);
+    }
+
+    [Fact]
+    public async Task Waiting_for_a_concurrency_slot_does_not_head_of_line_block_behind_a_slower_key()
+    {
+        var (pool, _) = TestPool.Create(keyCount: 2, options => options.MaxConcurrencyPerKey = 1);
+
+        var first = await pool.RentAsync();
+        var second = await pool.RentAsync();
+
+        // Cursor now points back at `first`, so `first` is ordered[0], yet `second` finishes first.
+        var third = pool.RentAsync().AsTask();
+        Assert.False(third.IsCompleted);
+
+        await second.DisposeAsync();
+
+        await using var granted = await third.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(second.Key.Id, granted.Key.Id);
+
+        await first.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task NoKeyAvailable_reports_earliest_cooldown_only_for_matching_candidates()
+    {
+        var (pool, _) = TestPool.Create(keyCount: 0, options =>
+        {
+            options.AddKey(new ApiKey("paid-key-value-0000000000000000")
+            {
+                Tags = new Dictionary<string, string> { ["tier"] = "paid" },
+            });
+            options.AddKey(new ApiKey("free-key-value-0000000000000000")
+            {
+                Tags = new Dictionary<string, string> { ["tier"] = "free" },
+            });
+        });
+
+        await using (var free = await pool.RentAsync(new RentOptions { RequireTag = "tier=free" }))
+        {
+            free.ReportVerdict(KeyVerdict.Rotate(TimeSpan.FromMinutes(10), QuotaClass.RequestsPerMinute, "cooling"));
+        }
+
+        await using (var paid = await pool.RentAsync(new RentOptions { RequireTag = "tier=paid" }))
+        {
+            paid.ReportVerdict(KeyVerdict.Disable("revoked"));
+        }
+
+        var error = await Assert.ThrowsAsync<NoKeyAvailableException>(
+            async () => await pool.RentAsync(new RentOptions { RequireTag = "tier=paid" }));
+
+        Assert.Null(error.EarliestAvailableAt);
+    }
+
+    [Fact]
+    public async Task Weighted_round_robin_distributes_traffic_proportionally_to_key_weight()
+    {
+        var (pool, _) = TestPool.Create(keyCount: 0, options =>
+        {
+            options.Selector = KeySelectors.WeightedRoundRobin;
+            options.AddKey("heavy-key-value-000000000000000", weight: 3);
+            options.AddKey("light-key-value-000000000000000", weight: 1);
+        });
+
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < 8; i++)
+        {
+            await using var lease = await pool.RentAsync();
+            counts[lease.Key.Id] = counts.GetValueOrDefault(lease.Key.Id) + 1;
+        }
+
+        Assert.Equal(6, counts[ApiKey.Fingerprint("heavy-key-value-000000000000000")]);
+        Assert.Equal(2, counts[ApiKey.Fingerprint("light-key-value-000000000000000")]);
+    }
+
+    [Fact]
+    public async Task Affinity_selector_routes_the_same_affinity_key_to_the_same_credential()
+    {
+        var (pool, _) = TestPool.Create(keyCount: 4, options => options.Selector = KeySelectors.Affinity);
+        var chosen = new List<string>();
+
+        for (var i = 0; i < 5; i++)
+        {
+            await using var lease = await pool.RentAsync(new RentOptions { AffinityKey = "tenant-42" });
+            chosen.Add(lease.Key.Id);
+        }
+
+        Assert.Single(chosen.Distinct());
+    }
 }

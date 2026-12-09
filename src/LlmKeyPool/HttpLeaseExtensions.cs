@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using LlmKeyPool.Policies;
 
 namespace LlmKeyPool;
 
@@ -24,6 +25,26 @@ public static class HttpLeaseExtensions
         }
 
         return headers;
+    }
+
+    /// <summary>
+    /// Records success and extracts any proactive rate-limit headers from <paramref name="response"/>.
+    /// </summary>
+    public static void ReportSuccess(
+        this IKeyLease lease,
+        HttpResponseMessage response,
+        long tokensUsed = 0,
+        DateTimeOffset? now = null)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        ArgumentNullException.ThrowIfNull(response);
+
+        var headers = response.ToHeaderDictionary();
+        var feedback = ProviderSignals.TryParseRateLimitFeedback(headers, now ?? DateTimeOffset.UtcNow, out var parsed)
+            ? parsed
+            : null;
+
+        lease.ReportSuccess(tokensUsed, feedback);
     }
 
     /// <summary>

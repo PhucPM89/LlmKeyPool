@@ -34,14 +34,11 @@ public sealed class QuotaAwareFailurePolicy : IKeyFailurePolicy
     /// <inheritdoc />
     public KeyVerdict Classify(in KeyFailureContext context)
     {
-        if (ProviderSignals.IsContentRefusal(context.Message))
-        {
-            return KeyVerdict.ContentRefused("provider refused the content");
-        }
-
         if (context.StatusCode is not { } status)
         {
-            return ClassifyException(context.Exception);
+            return ProviderSignals.IsContentRefusal(context.Message)
+                ? KeyVerdict.ContentRefused("provider refused the content")
+                : ClassifyException(context.Exception);
         }
 
         return status switch
@@ -51,8 +48,11 @@ public sealed class QuotaAwareFailurePolicy : IKeyFailurePolicy
             402 => KeyVerdict.Disable("402 payment required", QuotaClass.Billing),
             403 => ClassifyForbidden(context),
             408 or 409 or 425 => KeyVerdict.Retryable($"{status} transient"),
+            529 => ClassifyOverloaded(context),
             >= 500 => KeyVerdict.Retryable($"{status} upstream error"),
-            >= 400 => KeyVerdict.Fatal($"{status} client error"),
+            >= 400 => ProviderSignals.IsContentRefusal(context.Message)
+                ? KeyVerdict.ContentRefused("provider refused the content")
+                : KeyVerdict.Fatal($"{status} client error"),
             _ => KeyVerdict.Retryable($"{status} unexpected"),
         };
     }
@@ -75,6 +75,18 @@ public sealed class QuotaAwareFailurePolicy : IKeyFailurePolicy
         return quota is QuotaClass.Unknown
             ? KeyVerdict.Disable("403 forbidden")
             : ClassifyRateLimit(context);
+    }
+
+    private KeyVerdict ClassifyOverloaded(in KeyFailureContext context)
+    {
+        var hint = ReadProviderHint(context);
+        var cooldown = (hint ?? Profile.ConcurrencyCooldown) + Profile.Safety;
+        if (cooldown > Profile.MaxCooldown)
+        {
+            cooldown = Profile.MaxCooldown;
+        }
+
+        return KeyVerdict.Rotate(cooldown, QuotaClass.Concurrency, $"{Profile.Name}: 529 overloaded");
     }
 
     private KeyVerdict ClassifyRateLimit(in KeyFailureContext context)

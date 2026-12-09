@@ -37,11 +37,10 @@ jobs:
         run: dotnet test --configuration Release
 
       - name: Pack
-        run: >
-          dotnet pack src/LlmKeyPool/LlmKeyPool.csproj
-          --configuration Release
-          -p:Version=${{ steps.version.outputs.value }}
-          --output ./artifacts
+        run: |
+          dotnet pack src/LlmKeyPool/LlmKeyPool.csproj --configuration Release -p:Version=${{ steps.version.outputs.value }} --output ./artifacts
+          dotnet pack src/LlmKeyPool.Extensions.AI/LlmKeyPool.Extensions.AI.csproj --configuration Release -p:Version=${{ steps.version.outputs.value }} --output ./artifacts
+          dotnet pack src/LlmKeyPool.Redis/LlmKeyPool.Redis.csproj --configuration Release -p:Version=${{ steps.version.outputs.value }} --output ./artifacts
 
       # Trusted publishing: this exchanges the workflow's OIDC token for a short-lived
       # NuGet key. No long-lived secret is stored in the repository.

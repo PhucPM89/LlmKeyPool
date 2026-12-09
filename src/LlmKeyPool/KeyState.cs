@@ -13,7 +13,7 @@ namespace LlmKeyPool;
 /// <param name="InFlight">Requests currently holding a concurrency slot on this key.</param>
 /// <param name="SuccessCount">Successful attempts recorded for this key.</param>
 /// <param name="FailureCount">Failed attempts recorded for this key.</param>
-/// <param name="TokensUsed">Tokens reported through <see cref="IKeyLease.ReportSuccess"/>.</param>
+/// <param name="TokensUsed">Tokens reported through <see cref="IKeyLease.ReportSuccess(long)"/>.</param>
 /// <param name="LastUsedAt">When the key was last handed out.</param>
 /// <param name="LastErrorSummary">Truncated text of the most recent failure.</param>
 public sealed record KeyState(
@@ -33,4 +33,10 @@ public sealed record KeyState(
     /// <summary>Remaining cooldown relative to <paramref name="now"/>, or zero if the key is usable.</summary>
     public TimeSpan RemainingCooldown(DateTimeOffset now) =>
         CooldownUntil is { } until && until > now ? until - now : TimeSpan.Zero;
+
+    /// <summary>
+    /// Active per-scope (e.g. per-model) cooldowns on this key, empty when none are cooling.
+    /// </summary>
+    public IReadOnlyDictionary<string, DateTimeOffset> ScopedCooldowns { get; init; } =
+        new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
 }
